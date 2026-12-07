@@ -30,7 +30,7 @@ def utcnow():
 
 def naive_utcnow():
     """Naive UTC datetime for comparison with timezone-naive pandas columns."""
-    return datetime.utcnow()
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 st.set_page_config(page_title="Zeek Summary", layout="wide")
 st.title("Zeek Near-Real-Time Summary")
