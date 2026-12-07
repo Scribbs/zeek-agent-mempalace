@@ -291,20 +291,17 @@ def build_d3_graph(df, max_edges=150):
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
-    """Extract the final structured answer (after </think> or starting at ## Findings)."""
+    """Extract the final structured answer."""
     if not text:
         return ""
-    # Prefer content after last </think>
     if "</think>" in text.lower():
         parts = re.split(r"</think>", text, flags=re.IGNORECASE)
         text = parts[-1].strip()
-    # Prefer content starting at the last ## Findings or Findings header
-    for marker in ("## Findings", "##Findings", "Findings:"):
+    for marker in ("## Findings", "##Findings", "Findings:", "## Historical Context", "Historical Context:"):
         if marker in text:
             idx = text.rfind(marker)
             text = text[idx:].strip()
             break
-    # Drop any remaining think blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<reasoning>.*?</reasoning>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -339,38 +336,47 @@ def strip_reasoning(text: str) -> str:
     result = "\n".join(cleaned).strip()
     return result if result else text.strip()
 
+def _llm_call(prompt: str, system: str) -> str:
+    r = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt}
+        ],
+        temperature=0.1,
+        max_tokens=1200
+    )
+    raw = r.choices[0].message.content or ""
+    return strip_reasoning(raw)
+
 def summarize(text, historical_context=""):
     if not text.strip():
         return "No recent data."
-    hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
-    prompt = f"""Summarize these Zeek logs for a security analyst.
-
-Output EXACTLY this structure and nothing else:
-
-## Findings
-- bullet
-- bullet
-
-## Historical Context
-- bullet comparing to baseline
-- bullet
-
-Do not stop early. Complete both sections fully.
-
-{text[:12000]}{hist}"""
     try:
-        r = client.chat.completions.create(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": "You are a security analyst. Output only the final structured summary with ## Findings and ## Historical Context sections. Complete every bullet. Do not include planning or reasoning."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.1,
-            max_tokens=2500
+        findings_prompt = f"""List the key security findings from these Zeek logs as a short bullet list.
+No preamble. Start with ## Findings.
+
+{text[:10000]}"""
+        findings = _llm_call(
+            findings_prompt,
+            "Output only a concise bullet list of security findings. Start with ## Findings. No reasoning."
         )
-        raw = r.choices[0].message.content or ""
-        cleaned = strip_reasoning(raw)
-        return cleaned if cleaned else raw
+
+        hist_prompt = f"""Compare the current Zeek activity against this historical context.
+Start with ## Historical Context.
+Bullet points only.
+
+Current logs:
+{text[:6000]}
+
+Historical context:
+{historical_context[:3000]}"""
+        historical = _llm_call(
+            hist_prompt,
+            "Output only a concise bullet list comparing current activity to the baseline. Start with ## Historical Context. No reasoning."
+        ) if historical_context else "## Historical Context\n- No historical context available yet."
+
+        return f"{findings}\n\n{historical}"
     except Exception as e:
         return f"LLM error: {e}"
 
