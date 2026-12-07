@@ -68,14 +68,17 @@ def mempalace_call(tool: str, arguments: dict):
 def store_in_mempalace(summary: str, top_talkers: str = ""):
     """Store a summary drawer in the Zeek wing."""
     if not mempalace_available():
-        return
+        return None
     content = f"Timestamp: {utcnow().isoformat()}Z\nTop talkers: {top_talkers}\n\n{summary}"
-    mempalace_call("mempalace_add_drawer", {
+    result = mempalace_call("mempalace_add_drawer", {
         "wing": "zeek",
         "room": "summaries",
         "content": content,
-        "source": "zeek-summarizer"
+        "source_file": "zeek-summarizer"
     })
+    # Log the full response so we can see if it was actually stored
+    print(f"[MemPalace] add_drawer result: {result}", flush=True)
+    return result
 
 def extract_text_from_result(result) -> str:
     """Best-effort extraction of text from various MCP result shapes."""
@@ -414,7 +417,9 @@ while True:
                 if summary and not summary.startswith("LLM error") and summary != "No recent data.":
                     save_summary(summary)
                     top_str = ", ".join(top_hosts[:3]) if top_hosts else ""
-                    store_in_mempalace(summary, top_str)
+                    write_result = store_in_mempalace(summary, top_str)
+                    if write_result:
+                        st.caption(f"MemPalace write: {str(write_result)[:200]}")
 
         if historical:
             with st.expander("MemPalace historical context used"):
