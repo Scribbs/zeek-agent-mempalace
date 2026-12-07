@@ -291,12 +291,20 @@ def build_d3_graph(df, max_edges=150):
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
-    """Keep only the final answer after any </think> or reasoning marker."""
+    """Extract the final structured answer (after </think> or starting at ## Findings)."""
     if not text:
         return ""
+    # Prefer content after last </think>
     if "</think>" in text.lower():
         parts = re.split(r"</think>", text, flags=re.IGNORECASE)
         text = parts[-1].strip()
+    # Prefer content starting at the last ## Findings or Findings header
+    for marker in ("## Findings", "##Findings", "Findings:"):
+        if marker in text:
+            idx = text.rfind(marker)
+            text = text[idx:].strip()
+            break
+    # Drop any remaining think blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<reasoning>.*?</reasoning>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -318,6 +326,8 @@ def strip_reasoning(text: str) -> str:
         "structure:",
         "or combine",
         "make sure it's",
+        "do not stop early",
+        "let me parse",
     )
     for line in lines:
         stripped = line.strip()
