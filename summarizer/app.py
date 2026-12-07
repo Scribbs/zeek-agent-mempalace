@@ -294,11 +294,9 @@ def strip_reasoning(text: str) -> str:
     """Keep only the final answer after any </think> or reasoning marker."""
     if not text:
         return ""
-    # Prefer content after the last </think> (model often puts reasoning first)
     if "</think>" in text.lower():
         parts = re.split(r"</think>", text, flags=re.IGNORECASE)
         text = parts[-1].strip()
-    # Also drop any remaining <think>...</think> blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<reasoning>.*?</reasoning>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -336,19 +334,29 @@ def summarize(text, historical_context=""):
         return "No recent data."
     hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
     prompt = f"""Summarize these Zeek logs for a security analyst.
-Return a clear bullet list of findings. You may use short section headers if helpful.
-Compare against historical context when available. No long reasoning preamble.
+
+Output EXACTLY this structure and nothing else:
+
+## Findings
+- bullet
+- bullet
+
+## Historical Context
+- bullet comparing to baseline
+- bullet
+
+Do not stop early. Complete both sections fully.
 
 {text[:12000]}{hist}"""
     try:
         r = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "Output a concise bullet list of security findings. You may include short section headers such as Findings or Historical context. Do not include long internal reasoning or planning."},
+                {"role": "system", "content": "You are a security analyst. Output only the final structured summary with ## Findings and ## Historical Context sections. Complete every bullet. Do not include planning or reasoning."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=2000
+            max_tokens=2500
         )
         raw = r.choices[0].message.content or ""
         cleaned = strip_reasoning(raw)
