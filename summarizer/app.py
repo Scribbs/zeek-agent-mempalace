@@ -6,7 +6,7 @@ import re
 import json
 from openai import OpenAI
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from streamlit_d3_network import st_d3_network, Node, Link, Zone
 import httpx
@@ -23,7 +23,10 @@ SUMMARIES_FILE = DATA_DIR / "summaries.jsonl"
 REFRESH = int(os.getenv("REFRESH_SECONDS", "300"))  # 5 minutes default
 WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
-MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "")
+MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
+
+def utcnow():
+    return datetime.now(timezone.utc)
 
 st.set_page_config(page_title="Zeek Summary", layout="wide")
 st.title("Zeek Near-Real-Time Summary")
@@ -43,14 +46,17 @@ def mempalace_call(tool: str, arguments: dict):
             "method": "tools/call",
             "params": {"name": tool, "arguments": arguments}
         }
-        headers = {}
+        headers = {"Content-Type": "application/json"}
         if MEMPALACE_TOKEN:
             headers["Authorization"] = f"Bearer {MEMPALACE_TOKEN}"
-        with httpx.Client(timeout=10.0) as c:
+        with httpx.Client(timeout=15.0) as c:
             r = c.post(MEMPALACE_URL, json=payload, headers=headers)
             r.raise_for_status()
             data = r.json()
             return data.get("result")
+    except httpx.HTTPStatusError as e:
+        st.sidebar.warning(f"MemPalace HTTP {e.response.status_code}: {e.response.text[:200]}")
+        return None
     except Exception as e:
         st.sidebar.warning(f"MemPalace call failed: {e}")
         return None
@@ -59,7 +65,7 @@ def store_in_mempalace(summary: str, top_talkers: str = ""):
     """Store a summary drawer in the Zeek wing."""
     if not mempalace_available():
         return
-    content = f"Timestamp: {datetime.utcnow().isoformat()}Z\nTop talkers: {top_talkers}\n\n{summary}"
+    content = f"Timestamp: {utcnow().isoformat()}Z\nTop talkers: {top_talkers}\n\n{summary}"
     mempalace_call("mempalace_add_drawer", {
         "wing": "zeek",
         "room": "summaries",
@@ -125,7 +131,7 @@ def load_log(name):
 
         if "ts" in df.columns:
             df["ts"] = pd.to_datetime(df["ts"], unit="s", errors="coerce")
-            cutoff = datetime.utcnow() - timedelta(minutes=WINDOW_MIN)
+            cutoff = utcnow() - timedelta(minutes=WINDOW_MIN)
             recent = df[df["ts"] >= cutoff]
             if recent.empty:
                 return df.tail(200), f"No rows in last {WINDOW_MIN} min; showing last 200"
@@ -236,7 +242,7 @@ Compare against historical context when available.
 def save_summary(summary: str):
     """Append a timestamped summary to the JSONL store."""
     entry = {
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": utcnow().isoformat().replace("+00:00", "Z"),
         "summary": summary,
         "model": MODEL,
         "window_min": WINDOW_MIN,
@@ -291,9 +297,9 @@ with st.sidebar:
 
     if mempalace_available():
         if MEMPALACE_TOKEN:
-            st.success("MemPalace memory enabled (authenticated)")
+            st.success(f"MemPalace memory enabled (token length: {len(MEMPALACE_TOKEN)})")
         else:
-            st.success("MemPalace memory enabled")
+            st.warning("MemPalace enabled but no token set")
     else:
         st.info("MemPalace disabled (set MEMPALACE_URL)")
 
