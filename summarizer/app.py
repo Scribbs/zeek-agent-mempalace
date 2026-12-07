@@ -12,6 +12,7 @@ from streamlit_d3_network import st_d3_network, Node, Link, Zone
 from ipwhois import IPWhois
 import httpx
 from functools import lru_cache
+import plotly.graph_objects as go
 
 client = OpenAI(
     base_url=os.getenv("VLLM_BASE_URL", "http://host.docker.internal:8000/v1"),
@@ -182,7 +183,6 @@ def lookup_whois(ip: str) -> str:
     try:
         obj = IPWhois(ip)
         result = obj.lookup_rdap(depth=1)
-        # Prefer network name or org
         network = result.get("network") or {}
         name = network.get("name") or network.get("handle") or ""
         org = ""
@@ -196,6 +196,71 @@ def lookup_whois(ip: str) -> str:
         return name or org or "Unknown"
     except Exception:
         return "Lookup failed"
+
+def build_sankey(conn: pd.DataFrame, max_flows: int = 40):
+    """Build a Plotly Sankey of source → external destination (with WHOIS label)."""
+    if conn.empty or "id.orig_h" not in conn.columns or "id.resp_h" not in conn.columns:
+        return None
+
+    # Only external destinations
+    mask = conn["id.resp_h"].astype(str).apply(lambda ip: ip_zone(ip) in ("external", "ipv6"))
+    flows = conn[mask]
+    if flows.empty:
+        return None
+
+    # Aggregate top flows
+    agg = (
+        flows.groupby(["id.orig_h", "id.resp_h"])
+        .size()
+        .reset_index(name="count")
+        .sort_values("count", ascending=False)
+        .head(max_flows)
+    )
+    if agg.empty:
+        return None
+
+    # Unique nodes: sources first, then destinations
+    sources = agg["id.orig_h"].unique().tolist()
+    destinations = agg["id.resp_h"].unique().tolist()
+
+    # Labels: sources plain, destinations with WHOIS
+    labels = sources[:]
+    dest_labels = []
+    for dst in destinations:
+        whois = lookup_whois(dst)
+        short = whois if len(whois) < 40 else whois[:37] + "..."
+        dest_labels.append(f"{dst}<br>{short}")
+    labels.extend(dest_labels)
+
+    src_index = {ip: i for i, ip in enumerate(sources)}
+    dst_index = {ip: len(sources) + i for i, ip in enumerate(destinations)}
+
+    source_idx = [src_index[s] for s in agg["id.orig_h"]]
+    target_idx = [dst_index[d] for d in agg["id.resp_h"]]
+    values = agg["count"].tolist()
+
+    fig = go.Figure(data=[go.Sankey(
+        node=dict(
+            pad=15,
+            thickness=18,
+            line=dict(color="black", width=0.4),
+            label=labels,
+            color=["#4da6ff"] * len(sources) + ["#ff8a65"] * len(destinations),
+        ),
+        link=dict(
+            source=source_idx,
+            target=target_idx,
+            value=values,
+            color="rgba(150,150,150,0.35)",
+        )
+    )])
+    fig.update_layout(
+        title="Source → External Destination Flows",
+        font_size=11,
+        height=520,
+        margin=dict(l=10, r=10, t=40, b=10),
+    )
+    return fig
 
 def build_d3_graph(df, max_edges=150, zone_filter=None):
     if df.empty or "id.orig_h" not in df.columns or "id.resp_h" not in df.columns:
@@ -425,47 +490,14 @@ while True:
                 expanded=True,
             )
 
-        # Top Sources and External Destinations side by side
-        col_top, col_ext = st.columns(2)
-        with col_top:
-            if not conn.empty and "id.orig_h" in conn.columns:
-                top = (
-                    conn.groupby("id.orig_h")
-                    .size()
-                    .nlargest(10)
-                    .reset_index(name="connections")
-                    .rename(columns={"id.orig_h": "source"})
-                )
-                st.subheader("Top Sources")
-                st.dataframe(top, hide_index=True, height=280)
-            else:
-                st.subheader("Top Sources")
-                st.info("No data")
-
-        with col_ext:
-            st.subheader("External Destinations")
-            if not conn.empty and "id.resp_h" in conn.columns:
-                # Filter to external IPv4/IPv6 destinations
-                ext_mask = conn["id.resp_h"].astype(str).apply(lambda ip: ip_zone(ip) in ("external", "ipv6"))
-                ext_conn = conn[ext_mask]
-                if not ext_conn.empty:
-                    top_ext = (
-                        ext_conn.groupby("id.resp_h")
-                        .size()
-                        .nlargest(10)
-                        .reset_index(name="connections")
-                        .rename(columns={"id.resp_h": "destination"})
-                    )
-                    top_ext["whois"] = top_ext["destination"].apply(lookup_whois)
-                    st.dataframe(
-                        top_ext[["destination", "whois", "connections"]],
-                        hide_index=True,
-                        height=280,
-                    )
-                else:
-                    st.info("No external destinations in window")
-            else:
-                st.info("No data")
+        # Sankey: source → external destination (with WHOIS)
+        st.subheader("Traffic Flows (Sankey)")
+        st.caption("Left = source IPs · Right = external destinations (labeled with WHOIS/network name) · Width = connection count")
+        sankey_fig = build_sankey(conn)
+        if sankey_fig is not None:
+            st.plotly_chart(sankey_fig, use_container_width=True)
+        else:
+            st.info("No external destination flows in the current window")
 
         if extra_names:
             st.subheader("Additional Logs")
