@@ -23,6 +23,7 @@ SUMMARIES_FILE = DATA_DIR / "summaries.jsonl"
 REFRESH = int(os.getenv("REFRESH_SECONDS", "300"))  # 5 minutes default
 WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
+MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "")
 
 st.set_page_config(page_title="Zeek Summary", layout="wide")
 st.title("Zeek Near-Real-Time Summary")
@@ -42,8 +43,11 @@ def mempalace_call(tool: str, arguments: dict):
             "method": "tools/call",
             "params": {"name": tool, "arguments": arguments}
         }
+        headers = {}
+        if MEMPALACE_TOKEN:
+            headers["Authorization"] = f"Bearer {MEMPALACE_TOKEN}"
         with httpx.Client(timeout=10.0) as c:
-            r = c.post(MEMPALACE_URL, json=payload)
+            r = c.post(MEMPALACE_URL, json=payload, headers=headers)
             r.raise_for_status()
             data = r.json()
             return data.get("result")
@@ -197,7 +201,7 @@ def strip_reasoning(text: str) -> str:
     bullet_idx = None
     for i, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith(("-", "*", "•")) or re.match(r"^\d+[.)]\s", stripped):
+        if stripped.startswith(("-", "*", "\u2022")) or re.match(r"^\d+[.)]\s", stripped):
             bullet_idx = i
             break
     if bullet_idx is not None and bullet_idx > 1:
@@ -286,7 +290,10 @@ with st.sidebar:
         st.caption("No past summaries yet")
 
     if mempalace_available():
-        st.success("MemPalace memory enabled")
+        if MEMPALACE_TOKEN:
+            st.success("MemPalace memory enabled (authenticated)")
+        else:
+            st.success("MemPalace memory enabled")
     else:
         st.info("MemPalace disabled (set MEMPALACE_URL)")
 
