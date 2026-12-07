@@ -291,9 +291,14 @@ def build_d3_graph(df, max_edges=150):
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
-    """Remove only pure internal planning; keep section headers and findings."""
+    """Keep only the final answer after any </think> or reasoning marker."""
     if not text:
         return ""
+    # Prefer content after the last </think> (model often puts reasoning first)
+    if "</think>" in text.lower():
+        parts = re.split(r"</think>", text, flags=re.IGNORECASE)
+        text = parts[-1].strip()
+    # Also drop any remaining <think>...</think> blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<reasoning>.*?</reasoning>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -311,6 +316,10 @@ def strip_reasoning(text: str) -> str:
         "no preamble",
         "return only a",
         "use historical context to",
+        "keep it concise",
+        "structure:",
+        "or combine",
+        "make sure it's",
     )
     for line in lines:
         stripped = line.strip()
