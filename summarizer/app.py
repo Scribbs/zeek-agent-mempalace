@@ -76,7 +76,6 @@ def store_in_mempalace(summary: str, top_talkers: str = ""):
         "content": content,
         "source_file": "zeek-summarizer"
     })
-    # Log the full response so we can see if it was actually stored
     print(f"[MemPalace] add_drawer result: {result}", flush=True)
     return result
 
@@ -89,7 +88,6 @@ def extract_text_from_result(result) -> str:
         if isinstance(obj, str):
             texts.append(obj)
         elif isinstance(obj, dict):
-            # Common MCP content shapes
             if "text" in obj and isinstance(obj["text"], str):
                 texts.append(obj["text"])
             if "content" in obj:
@@ -101,7 +99,6 @@ def extract_text_from_result(result) -> str:
             for item in obj:
                 walk(item)
     walk(result)
-    # Deduplicate while preserving order
     seen = set()
     unique = []
     for t in texts:
@@ -157,7 +154,6 @@ def load_log(name):
 
         if "ts" in df.columns:
             df["ts"] = pd.to_datetime(df["ts"], unit="s", errors="coerce")
-            # Use naive UTC for comparison with timezone-naive pandas column
             cutoff = naive_utcnow() - timedelta(minutes=WINDOW_MIN)
             recent = df[df["ts"] >= cutoff]
             if recent.empty:
@@ -224,22 +220,26 @@ def build_d3_graph(df, max_edges=150):
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
+    """Light cleanup only — do not truncate the summary."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    for marker in ("**Summary**", "Summary:", "## Summary", "Final summary:"):
-        idx = text.lower().find(marker.lower())
-        if idx != -1:
-            text = text[idx:]
-            break
+    # Remove leading instruction echoes if the model repeated the prompt
     lines = text.splitlines()
-    bullet_idx = None
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith(("-", "*", "\u2022")) or re.match(r"^\d+[.)]\s", stripped):
-            bullet_idx = i
-            break
-    if bullet_idx is not None and bullet_idx > 1:
-        text = "\n".join(lines[bullet_idx:])
-    return text.strip()
+    cleaned = []
+    skip_prefixes = (
+        "output only",
+        "no reasoning",
+        "no preamble",
+        "return only",
+        "use historical",
+        "let's analyze",
+        "analysis:",
+    )
+    for line in lines:
+        lower = line.strip().lower()
+        if any(lower.startswith(p) for p in skip_prefixes):
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
 
 def summarize(text, historical_context=""):
     if not text.strip():
@@ -249,16 +249,16 @@ def summarize(text, historical_context=""):
 Return ONLY a short bullet list of findings. No preamble.
 Compare against historical context when available.
 
-{text[:6000]}{hist}"""
+{text[:8000]}{hist}"""
     try:
         r = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "Output only a bullet list of security findings. No reasoning, no instructions, no preamble. Use historical context to highlight deviations from baseline."},
+                {"role": "system", "content": "Output only a concise bullet list of security findings. No reasoning, no instructions, no preamble. Use historical context to highlight deviations from baseline."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=400
+            max_tokens=800
         )
         raw = r.choices[0].message.content or ""
         cleaned = strip_reasoning(raw)
