@@ -9,6 +9,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from streamlit_d3_network import st_d3_network, Node, Link, Zone
+from streamlit_elements import elements, dashboard, mui, html
 import httpx
 
 client = OpenAI(
@@ -20,12 +21,12 @@ ZEEK_DIR = Path("/zeek/logs")
 DATA_DIR = Path("/app/data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SUMMARIES_FILE = DATA_DIR / "summaries.jsonl"
-REFRESH = int(os.getenv("REFRESH_SECONDS", "300"))  # 5 minutes default
+LAYOUT_FILE = DATA_DIR / "dashboard_layout.json"
+REFRESH = int(os.getenv("REFRESH_SECONDS", "300"))
 WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
 MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
 
-# Preferred columns for well-known logs (others fall back to first columns)
 PREFER_MAP = {
     "weird": ["ts", "name", "id.orig_h", "id.resp_h", "notice", "peer"],
     "http": ["ts", "id.orig_h", "id.resp_h", "method", "host", "uri", "status_code", "user_agent"],
@@ -43,18 +44,16 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 def naive_utcnow():
-    """Naive UTC datetime for comparison with timezone-naive pandas columns."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 st.set_page_config(page_title="Zeek Summary", layout="wide")
 st.title("Zeek Near-Real-Time Summary")
-st.caption("Powered by NemoClaw / OpenShell + vLLM + MemPalace")
+st.caption("Powered by NemoClaw / OpenShell + vLLM + MemPalace  ·  Drag and resize cards ·  Layout is saved")
 
 def mempalace_available():
     return bool(MEMPALACE_URL)
 
 def mempalace_call(tool: str, arguments: dict):
-    """Simple MCP tool call over HTTP (Streamable HTTP / JSON-RPC style)."""
     if not mempalace_available():
         return None
     try:
@@ -70,17 +69,12 @@ def mempalace_call(tool: str, arguments: dict):
         with httpx.Client(timeout=15.0) as c:
             r = c.post(MEMPALACE_URL, json=payload, headers=headers)
             r.raise_for_status()
-            data = r.json()
-            return data.get("result")
-    except httpx.HTTPStatusError as e:
-        st.sidebar.warning(f"MemPalace HTTP {e.response.status_code}: {e.response.text[:200]}")
-        return None
+            return r.json().get("result")
     except Exception as e:
         st.sidebar.warning(f"MemPalace call failed: {e}")
         return None
 
 def store_in_mempalace(summary: str, top_talkers: str = ""):
-    """Store a summary drawer in the Zeek wing."""
     if not mempalace_available():
         return None
     content = f"Timestamp: {utcnow().isoformat()}Z\nTop talkers: {top_talkers}\n\n{summary}"
@@ -94,7 +88,6 @@ def store_in_mempalace(summary: str, top_talkers: str = ""):
     return result
 
 def extract_text_from_result(result) -> str:
-    """Best-effort extraction of text from various MCP result shapes."""
     if not result:
         return ""
     texts = []
@@ -123,31 +116,18 @@ def extract_text_from_result(result) -> str:
     return "\n---\n".join(unique)[:4000]
 
 def retrieve_context(hosts: list[str]) -> str:
-    """Pull relevant historical context for the current hosts."""
     if not mempalace_available() or not hosts:
         return ""
     query = " ".join(hosts[:5])
-    result = mempalace_call("mempalace_search", {
-        "query": query,
-        "wing": "zeek",
-        "limit": 5
-    })
+    result = mempalace_call("mempalace_search", {"query": query, "wing": "zeek", "limit": 5})
     return extract_text_from_result(result)
 
 def discover_logs():
-    """Return sorted list of log names (without .log) found in ZEEK_DIR."""
     if not ZEEK_DIR.exists():
         return []
-    names = []
-    for p in ZEEK_DIR.glob("*.log"):
-        if p.is_file() and p.stat().st_size > 0:
-            names.append(p.stem)
-    return sorted(names)
+    return sorted(p.stem for p in ZEEK_DIR.glob("*.log") if p.is_file() and p.stat().st_size > 0)
 
 def load_log(name):
-    """Load a Zeek log. Returns (df, status, message).
-    status: 'fresh' (data in last WINDOW_MIN), 'stale' (older data only), 'empty' (no data).
-    """
     p = ZEEK_DIR / f"{name}.log"
     if not p.exists():
         return pd.DataFrame(), "empty", f"{name}.log not found"
@@ -162,10 +142,8 @@ def load_log(name):
                 continue
             elif line.strip():
                 data_lines.append(line)
-
         if not data_lines:
             return pd.DataFrame(), "empty", f"{name}.log has no data rows"
-
         df = pd.read_csv(
             StringIO("\n".join(data_lines)),
             sep="\t",
@@ -174,19 +152,15 @@ def load_log(name):
             low_memory=False,
             on_bad_lines="skip",
         )
-
         if df.empty:
             return df, "empty", f"{name}.log parsed empty"
-
         if "ts" in df.columns:
             df["ts"] = pd.to_datetime(df["ts"], unit="s", errors="coerce")
             cutoff = naive_utcnow() - timedelta(minutes=WINDOW_MIN)
             recent = df[df["ts"] >= cutoff]
             if not recent.empty:
                 return recent, "fresh", None
-            # Has older data
             return df.tail(200), "stale", f"No rows in last {WINDOW_MIN} min; showing last 200"
-        # No timestamp column — treat as stale if any data
         return df, "stale", None
     except Exception as e:
         return pd.DataFrame(), "empty", f"Parse error on {name}.log: {e}"
@@ -203,12 +177,8 @@ def ip_zone(ip: str) -> str:
     return "external"
 
 def build_d3_graph(df, max_edges=150, zone_filter=None):
-    """Build nodes/links with zones for streamlit-d3-network.
-    zone_filter: set of zone names to include (None = all).
-    """
     if df.empty or "id.orig_h" not in df.columns or "id.resp_h" not in df.columns:
         return [], [], []
-
     edge_df = (
         df.groupby(["id.orig_h", "id.resp_h"])
         .agg(count=("id.orig_h", "size"))
@@ -216,21 +186,16 @@ def build_d3_graph(df, max_edges=150, zone_filter=None):
         .sort_values("count", ascending=False)
         .head(max_edges * 2)
     )
-
     nodes_dict = {}
     links = []
-
     for _, row in edge_df.iterrows():
         src, dst = str(row["id.orig_h"]), str(row["id.resp_h"])
         count = int(row["count"])
-
         src_zone = ip_zone(src)
         dst_zone = ip_zone(dst)
-
         if zone_filter is not None:
             if src_zone not in zone_filter or dst_zone not in zone_filter:
                 continue
-
         for ip, zone in ((src, src_zone), (dst, dst_zone)):
             if ip not in nodes_dict:
                 nodes_dict[ip] = Node(
@@ -240,44 +205,26 @@ def build_d3_graph(df, max_edges=150, zone_filter=None):
                     status="ok",
                     tooltip=[f"Zone: {zone}", f"Connections: {count}"],
                 )
-
         links.append(
-            Link(
-                source=src,
-                target=dst,
-                label=str(count),
-                width=max(1, min(6, count // 3)),
-            )
+            Link(source=src, target=dst, label=str(count), width=max(1, min(6, count // 3)))
         )
-
         if len(links) >= max_edges:
             break
-
     all_zones = [
         Zone(name="internal", label="Internal (IPv4)", color="#4da6ff"),
         Zone(name="external", label="External (IPv4)", color="#ff8a65"),
         Zone(name="ipv6", label="IPv6", color="#b388ff"),
     ]
-    if zone_filter is not None:
-        zones = [z for z in all_zones if z.name in zone_filter]
-    else:
-        zones = all_zones
-
+    zones = [z for z in all_zones if zone_filter is None or z.name in zone_filter]
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
-    """Light cleanup only — do not truncate the summary."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     lines = text.splitlines()
     cleaned = []
     skip_prefixes = (
-        "output only",
-        "no reasoning",
-        "no preamble",
-        "return only",
-        "use historical",
-        "let's analyze",
-        "analysis:",
+        "output only", "no reasoning", "no preamble", "return only",
+        "use historical", "let's analyze", "analysis:",
     )
     for line in lines:
         lower = line.strip().lower()
@@ -292,7 +239,7 @@ def summarize(text, historical_context=""):
     hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
     prompt = f"""Summarize these Zeek logs for a security analyst.
 Return ONLY a short bullet list of findings. No preamble.
-Cover all available log types (conn, notice, weird, http, dns, files, ssl, and any others present).
+Cover all available log types.
 Compare against historical context when available.
 
 {text[:16000]}{hist}"""
@@ -300,7 +247,7 @@ Compare against historical context when available.
         r = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "Output only a concise bullet list of security findings. No reasoning, no instructions, no preamble. Use historical context to highlight deviations from baseline."},
+                {"role": "system", "content": "Output only a concise bullet list of security findings. No reasoning, no instructions, no preamble."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
@@ -313,7 +260,6 @@ Compare against historical context when available.
         return f"LLM error: {e}"
 
 def save_summary(summary: str):
-    """Append a timestamped summary to the JSONL store."""
     entry = {
         "timestamp": utcnow().isoformat().replace("+00:00", "Z"),
         "summary": summary,
@@ -324,7 +270,6 @@ def save_summary(summary: str):
         f.write(json.dumps(entry) + "\n")
 
 def load_summaries(max_entries=200):
-    """Load recent summaries, newest first."""
     if not SUMMARIES_FILE.exists():
         return []
     entries = []
@@ -343,25 +288,24 @@ def load_summaries(max_entries=200):
     entries.reverse()
     return entries
 
-def render_log_table(title: str, df: pd.DataFrame, status: str, msg: str | None, prefer_cols: list[str], height=220, expanded=False):
-    """Render a collapsible table with a freshness status light."""
-    icon = status_icon(status)
-    label = f"{icon} {title}"
-    with st.expander(label, expanded=expanded):
-        if msg:
-            st.caption(msg)
-        if not df.empty:
-            cols = [c for c in prefer_cols if c in df.columns]
-            if not cols:
-                cols = list(df.columns)[:8]
-            st.dataframe(df[cols].head(30), height=height)
-        else:
-            st.info("No data")
+def load_layout():
+    if LAYOUT_FILE.exists():
+        try:
+            return json.loads(LAYOUT_FILE.read_text())
+        except Exception:
+            pass
+    return None
+
+def save_layout(layout):
+    try:
+        LAYOUT_FILE.write_text(json.dumps(layout))
+    except Exception as e:
+        print(f"Failed to save layout: {e}")
 
 # Sidebar controls
 with st.sidebar:
     st.header("Graph Controls")
-    layout = st.selectbox("Layout", ["force", "radial", "hierarchical", "grid", "community"], index=0)
+    graph_layout = st.selectbox("Layout", ["force", "radial", "hierarchical", "grid", "community"], index=0)
     max_edges = st.slider("Max edges", 20, 300, 120, 10)
     zone_options = ["internal", "external", "ipv6"]
     zone_filter = st.multiselect(
@@ -398,131 +342,169 @@ with st.sidebar:
     else:
         st.info("MemPalace disabled (set MEMPALACE_URL)")
 
+    if st.button("Reset dashboard layout"):
+        if LAYOUT_FILE.exists():
+            LAYOUT_FILE.unlink()
+        st.rerun()
+
+# Default layout
+DEFAULT_LAYOUT = [
+    dashboard.Item("graph", 0, 0, 8, 4, isDraggable=True, isResizable=True),
+    dashboard.Item("connections", 0, 4, 6, 3, isDraggable=True, isResizable=True),
+    dashboard.Item("notices", 6, 4, 6, 3, isDraggable=True, isResizable=True),
+    dashboard.Item("topsources", 0, 7, 4, 3, isDraggable=True, isResizable=True),
+    dashboard.Item("additional", 4, 7, 8, 4, isDraggable=True, isResizable=True),
+    dashboard.Item("summary", 0, 11, 12, 4, isDraggable=True, isResizable=True),
+]
+
+saved = load_layout()
+if saved:
+    # Convert saved dicts back to dashboard.Item if needed
+    try:
+        current_layout = [dashboard.Item(**item) if isinstance(item, dict) else item for item in saved]
+    except Exception:
+        current_layout = DEFAULT_LAYOUT
+else:
+    current_layout = DEFAULT_LAYOUT
+
 placeholder = st.empty()
 while True:
     with placeholder.container():
         all_logs = discover_logs()
-        # Always handle conn and notice specially; everything else is extra
         conn, conn_status, conn_msg = load_log("conn") if "conn" in all_logs else (pd.DataFrame(), "empty", "conn.log not found")
         notice, notice_status, notice_msg = load_log("notice") if "notice" in all_logs else (pd.DataFrame(), "empty", "notice.log not found")
         extra_names = [n for n in all_logs if n not in ("conn", "notice")]
         extras = {name: load_log(name) for name in extra_names}
 
-        st.subheader("Network Graph")
-        st.caption("Drag nodes to pin · Search with / · Zones: blue=internal IPv4, orange=external IPv4, purple=IPv6")
+        def on_layout_change(layout):
+            save_layout(layout)
 
-        if not conn.empty:
-            active_zones = set(zone_filter) if zone_filter else set()
-            nodes, links, zones = build_d3_graph(
-                conn,
-                max_edges=max_edges,
-                zone_filter=active_zones if active_zones else None,
-            )
-            if nodes and links:
-                highlight = [highlight_ip] if highlight_ip else None
-                result = st_d3_network(
-                    nodes=nodes,
-                    links=links,
-                    zones=zones,
-                    layout=layout,
-                    show_hulls=show_hulls,
-                    show_particles=show_particles,
-                    show_search=show_search,
-                    highlight=highlight,
-                    height=560,
-                )
-                if result and result.get("selected_node"):
-                    st.info(f"Selected: {result['selected_node'].get('label', '')}")
-            else:
-                st.info("No connections match the selected zones")
-        else:
-            st.info("No connection data for graph")
+        with elements("zeek_dashboard"):
+            with dashboard.Grid(current_layout, onLayoutChange=on_layout_change):
+                # Graph card
+                with mui.Paper(key="graph", elevation=3, sx={"p": 2, "height": "100%", "overflow": "auto"}):
+                    mui.Typography("Network Graph", variant="h6")
+                    html.div("Drag nodes to pin · Search with / · Zones: blue=internal IPv4, orange=external IPv4, purple=IPv6")
+                    if not conn.empty:
+                        active_zones = set(zone_filter) if zone_filter else set()
+                        nodes, links, zones = build_d3_graph(
+                            conn,
+                            max_edges=max_edges,
+                            zone_filter=active_zones if active_zones else None,
+                        )
+                        if nodes and links:
+                            highlight = [highlight_ip] if highlight_ip else None
+                            st_d3_network(
+                                nodes=nodes,
+                                links=links,
+                                zones=zones,
+                                layout=graph_layout,
+                                show_hulls=show_hulls,
+                                show_particles=show_particles,
+                                show_search=show_search,
+                                highlight=highlight,
+                                height=480,
+                            )
+                        else:
+                            st.info("No connections match the selected zones")
+                    else:
+                        st.info("No connection data for graph")
 
-        c1, c2 = st.columns(2)
-        with c1:
-            render_log_table(
-                "Recent Connections",
-                conn,
-                conn_status,
-                conn_msg,
-                ["ts", "id.orig_h", "id.resp_h", "id.resp_p", "proto", "service", "orig_bytes", "resp_bytes", "conn_state"],
-                height=280,
-                expanded=True,
-            )
-            if not conn.empty and "id.orig_h" in conn.columns:
-                top = (
-                    conn.groupby("id.orig_h")
-                    .size()
-                    .nlargest(10)
-                    .reset_index(name="connections")
-                    .rename(columns={"id.orig_h": "source"})
-                )
-                st.subheader("Top Sources")
-                st.dataframe(top, hide_index=True, height=280)
+                # Connections card
+                with mui.Paper(key="connections", elevation=3, sx={"p": 2, "height": "100%", "overflow": "auto"}):
+                    mui.Typography(f"{status_icon(conn_status)} Recent Connections", variant="h6")
+                    if conn_msg:
+                        st.caption(conn_msg)
+                    if not conn.empty:
+                        prefer = ["ts", "id.orig_h", "id.resp_h", "id.resp_p", "proto", "service", "orig_bytes", "resp_bytes", "conn_state"]
+                        cols = [c for c in prefer if c in conn.columns] or list(conn.columns)[:8]
+                        st.dataframe(conn[cols].head(30), height=300)
+                    else:
+                        st.info("No data")
 
-        with c2:
-            render_log_table(
-                "Notices",
-                notice,
-                notice_status,
-                notice_msg,
-                ["ts", "note", "msg", "src", "dst", "p"],
-                height=280,
-                expanded=True,
-            )
+                # Notices card
+                with mui.Paper(key="notices", elevation=3, sx={"p": 2, "height": "100%", "overflow": "auto"}):
+                    mui.Typography(f"{status_icon(notice_status)} Notices", variant="h6")
+                    if notice_msg:
+                        st.caption(notice_msg)
+                    if not notice.empty:
+                        prefer = ["ts", "note", "msg", "src", "dst", "p"]
+                        cols = [c for c in prefer if c in notice.columns] or list(notice.columns)[:6]
+                        st.dataframe(notice[cols].head(20), height=300)
+                    else:
+                        st.info("No data")
 
-        # All other logs — stacked vertically, collapsible
-        if extra_names:
-            st.subheader("Additional Logs")
-            st.caption(f"Discovered {len(extra_names)} log(s) in {ZEEK_DIR}  ·  🟢 data in last {WINDOW_MIN} min  ·  🟡 older data only  ·  🔴 empty")
-            for name in extra_names:
-                df, status, msg = extras[name]
-                prefer = PREFER_MAP.get(name, [])
-                render_log_table(name.upper(), df, status, msg, prefer, height=260, expanded=False)
+                # Top sources card
+                with mui.Paper(key="topsources", elevation=3, sx={"p": 2, "height": "100%", "overflow": "auto"}):
+                    mui.Typography("Top Sources", variant="h6")
+                    if not conn.empty and "id.orig_h" in conn.columns:
+                        top = (
+                            conn.groupby("id.orig_h")
+                            .size()
+                            .nlargest(10)
+                            .reset_index(name="connections")
+                            .rename(columns={"id.orig_h": "source"})
+                        )
+                        st.dataframe(top, hide_index=True, height=280)
+                    else:
+                        st.info("No data")
 
-        # Build summary blob from all logs
-        blob = ""
-        if not conn.empty:
-            blob += "CONN:\n" + conn.head(25).to_string() + "\n\n"
-        if not notice.empty:
-            blob += "NOTICES:\n" + notice.head(10).to_string() + "\n\n"
-        for name in extra_names:
-            df, _, _ = extras[name]
-            if not df.empty:
-                blob += f"{name.upper()}:\n" + df.head(12).to_string() + "\n\n"
+                # Additional logs card
+                with mui.Paper(key="additional", elevation=3, sx={"p": 2, "height": "100%", "overflow": "auto"}):
+                    mui.Typography("Additional Logs", variant="h6")
+                    st.caption(f"Discovered {len(extra_names)} log(s)  ·  🟢 last {WINDOW_MIN} min  ·  🟡 older  ·  🔴 empty")
+                    for name in extra_names:
+                        df, status, msg = extras[name]
+                        with st.expander(f"{status_icon(status)} {name.upper()}"):
+                            if msg:
+                                st.caption(msg)
+                            if not df.empty:
+                                prefer = PREFER_MAP.get(name, [])
+                                cols = [c for c in prefer if c in df.columns] or list(df.columns)[:8]
+                                st.dataframe(df[cols].head(20), height=200)
+                            else:
+                                st.info("No data")
 
-        # Extract top hosts for memory retrieval
-        top_hosts = []
-        if not conn.empty and "id.orig_h" in conn.columns:
-            top_hosts = conn["id.orig_h"].value_counts().head(5).index.tolist()
+                # LLM Summary card
+                with mui.Paper(key="summary", elevation=3, sx={"p": 2, "height": "100%", "overflow": "auto"}):
+                    mui.Typography("LLM Summary", variant="h6")
+                    blob = ""
+                    if not conn.empty:
+                        blob += "CONN:\n" + conn.head(25).to_string() + "\n\n"
+                    if not notice.empty:
+                        blob += "NOTICES:\n" + notice.head(10).to_string() + "\n\n"
+                    for name in extra_names:
+                        df, _, _ = extras[name]
+                        if not df.empty:
+                            blob += f"{name.upper()}:\n" + df.head(12).to_string() + "\n\n"
 
-        historical = retrieve_context(top_hosts)
+                    top_hosts = []
+                    if not conn.empty and "id.orig_h" in conn.columns:
+                        top_hosts = conn["id.orig_h"].value_counts().head(5).index.tolist()
 
-        st.subheader("LLM Summary")
+                    historical = retrieve_context(top_hosts)
 
-        if selected_idx is not None and selected_idx > 0:
-            hist = past[selected_idx]
-            st.info(f"Historical summary from {hist['timestamp'][:19].replace('T', ' ')} UTC")
-            st.markdown(hist["summary"])
-        else:
-            with st.spinner("Summarizing..."):
-                summary = summarize(blob, historical)
-                st.markdown(summary)
-                if summary and not summary.startswith("LLM error") and summary != "No recent data.":
-                    save_summary(summary)
-                    top_str = ", ".join(top_hosts[:3]) if top_hosts else ""
-                    write_result = store_in_mempalace(summary, top_str)
-                    if write_result:
-                        st.caption(f"MemPalace write: {str(write_result)[:200]}")
+                    if selected_idx is not None and selected_idx > 0:
+                        hist = past[selected_idx]
+                        st.info(f"Historical summary from {hist['timestamp'][:19].replace('T', ' ')} UTC")
+                        st.markdown(hist["summary"])
+                    else:
+                        with st.spinner("Summarizing..."):
+                            summary = summarize(blob, historical)
+                            st.markdown(summary)
+                            if summary and not summary.startswith("LLM error") and summary != "No recent data.":
+                                save_summary(summary)
+                                top_str = ", ".join(top_hosts[:3]) if top_hosts else ""
+                                write_result = store_in_mempalace(summary, top_str)
+                                if write_result:
+                                    st.caption(f"MemPalace write: {str(write_result)[:200]}")
 
-        if historical:
-            with st.expander("MemPalace historical context used"):
-                st.code(historical[:3000])
-        else:
-            with st.expander("MemPalace (no context retrieved)"):
-                st.caption(f"Queried hosts: {', '.join(top_hosts[:5]) if top_hosts else 'none'}")
-                raw = mempalace_call("mempalace_search", {"query": " ".join(top_hosts[:3]) or "zeek", "wing": "zeek", "limit": 3}) if mempalace_available() else None
-                st.code(str(raw)[:1000] if raw else "(empty result)")
+                    if historical:
+                        with st.expander("MemPalace historical context used"):
+                            st.code(historical[:3000])
+                    else:
+                        with st.expander("MemPalace (no context retrieved)"):
+                            st.caption(f"Queried hosts: {', '.join(top_hosts[:5]) if top_hosts else 'none'}")
 
         st.caption(
             f"Updated {datetime.now().strftime('%H:%M:%S')}  |  "
