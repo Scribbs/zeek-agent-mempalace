@@ -25,8 +25,19 @@ WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
 MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
 
-# Logs to include in the summary (beyond conn / notice)
-EXTRA_LOGS = ["weird", "http", "dns", "files", "ssl"]
+# Preferred columns for well-known logs (others fall back to first columns)
+PREFER_MAP = {
+    "weird": ["ts", "name", "id.orig_h", "id.resp_h", "notice", "peer"],
+    "http": ["ts", "id.orig_h", "id.resp_h", "method", "host", "uri", "status_code", "user_agent"],
+    "dns": ["ts", "id.orig_h", "id.resp_h", "query", "qtype_name", "rcode_name", "answers"],
+    "files": ["ts", "source", "id.orig_h", "id.resp_h", "mime_type", "filename", "total_bytes"],
+    "ssl": ["ts", "id.orig_h", "id.resp_h", "server_name", "version", "cipher", "validation_status"],
+    "smtp": ["ts", "id.orig_h", "id.resp_h", "mailfrom", "rcptto", "subject"],
+    "ssh": ["ts", "id.orig_h", "id.resp_h", "version", "auth_success", "client"],
+    "ftp": ["ts", "id.orig_h", "id.resp_h", "user", "command", "arg", "reply_msg"],
+    "dhcp": ["ts", "mac", "assigned_ip", "hostname", "domain"],
+    "ntp": ["ts", "id.orig_h", "id.resp_h", "mode", "stratum"],
+}
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -123,6 +134,16 @@ def retrieve_context(hosts: list[str]) -> str:
     })
     return extract_text_from_result(result)
 
+def discover_logs():
+    """Return sorted list of log names (without .log) found in ZEEK_DIR."""
+    if not ZEEK_DIR.exists():
+        return []
+    names = []
+    for p in ZEEK_DIR.glob("*.log"):
+        if p.is_file() and p.stat().st_size > 0:
+            names.append(p.stem)
+    return sorted(names)
+
 def load_log(name):
     """Load a Zeek log using the #fields header for column names."""
     p = ZEEK_DIR / f"{name}.log"
@@ -199,7 +220,6 @@ def build_d3_graph(df, max_edges=150, zone_filter=None):
         src_zone = ip_zone(src)
         dst_zone = ip_zone(dst)
 
-        # Skip edge if either endpoint is filtered out
         if zone_filter is not None:
             if src_zone not in zone_filter or dst_zone not in zone_filter:
                 continue
@@ -265,10 +285,10 @@ def summarize(text, historical_context=""):
     hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
     prompt = f"""Summarize these Zeek logs for a security analyst.
 Return ONLY a short bullet list of findings. No preamble.
-Cover connections, notices, weird activity, HTTP, DNS, files, and SSL when present.
+Cover all available log types (conn, notice, weird, http, dns, files, ssl, and any others present).
 Compare against historical context when available.
 
-{text[:14000]}{hist}"""
+{text[:16000]}{hist}"""
     try:
         r = client.chat.completions.create(
             model=MODEL,
@@ -371,9 +391,12 @@ with st.sidebar:
 placeholder = st.empty()
 while True:
     with placeholder.container():
-        conn, conn_err = load_log("conn")
-        notice, notice_err = load_log("notice")
-        extras = {name: load_log(name) for name in EXTRA_LOGS}
+        all_logs = discover_logs()
+        # Always handle conn and notice specially; everything else is extra
+        conn, conn_err = load_log("conn") if "conn" in all_logs else (pd.DataFrame(), "conn.log not found")
+        notice, notice_err = load_log("notice") if "notice" in all_logs else (pd.DataFrame(), "notice.log not found")
+        extra_names = [n for n in all_logs if n not in ("conn", "notice")]
+        extras = {name: load_log(name) for name in extra_names}
 
         st.subheader("Network Graph")
         st.caption("Drag nodes to pin · Search with / · Zones: blue=internal IPv4, orange=external IPv4, purple=IPv6")
@@ -427,30 +450,26 @@ while True:
                 height=280,
             )
 
-        # Additional logs — stacked vertically
-        st.subheader("Additional Logs")
-        prefer_map = {
-            "weird": ["ts", "name", "id.orig_h", "id.resp_h", "notice", "peer"],
-            "http": ["ts", "id.orig_h", "id.resp_h", "method", "host", "uri", "status_code", "user_agent"],
-            "dns": ["ts", "id.orig_h", "id.resp_h", "query", "qtype_name", "rcode_name", "answers"],
-            "files": ["ts", "source", "id.orig_h", "id.resp_h", "mime_type", "filename", "total_bytes"],
-            "ssl": ["ts", "id.orig_h", "id.resp_h", "server_name", "version", "cipher", "validation_status"],
-        }
-        for name in EXTRA_LOGS:
-            df, err = extras[name]
-            render_log_table(name.upper(), df, err, prefer_map.get(name, []), height=260)
-            st.divider()
+        # All other logs — stacked vertically
+        if extra_names:
+            st.subheader("Additional Logs")
+            st.caption(f"Discovered {len(extra_names)} log(s) in {ZEEK_DIR}")
+            for name in extra_names:
+                df, err = extras[name]
+                prefer = PREFER_MAP.get(name, [])
+                render_log_table(name.upper(), df, err, prefer, height=260)
+                st.divider()
 
         # Build summary blob from all logs
         blob = ""
         if not conn.empty:
-            blob += "CONN:\n" + conn.head(30).to_string() + "\n\n"
+            blob += "CONN:\n" + conn.head(25).to_string() + "\n\n"
         if not notice.empty:
             blob += "NOTICES:\n" + notice.head(10).to_string() + "\n\n"
-        for name in EXTRA_LOGS:
+        for name in extra_names:
             df, _ = extras[name]
             if not df.empty:
-                blob += f"{name.upper()}:\n" + df.head(15).to_string() + "\n\n"
+                blob += f"{name.upper()}:\n" + df.head(12).to_string() + "\n\n"
 
         # Extract top hosts for memory retrieval
         top_hosts = []
