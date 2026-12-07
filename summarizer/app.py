@@ -137,11 +137,9 @@ def check_vllm() -> tuple[bool, str]:
 def check_mempalace() -> tuple[bool, str]:
     if not mempalace_available():
         return False, "disabled"
-    # Lightweight probe
     result = mempalace_call("mempalace_status", {})
     if result is not None:
         return True, "MCP reachable"
-    # Fallback healthz if present
     try:
         base = MEMPALACE_URL.replace("/mcp", "")
         with httpx.Client(timeout=4.0) as c:
@@ -293,7 +291,7 @@ def build_d3_graph(df, max_edges=150):
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
-    """Aggressively remove internal reasoning / planning so only the final findings remain."""
+    """Remove only pure internal planning; keep section headers and findings."""
     if not text:
         return ""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
@@ -301,38 +299,27 @@ def strip_reasoning(text: str) -> str:
 
     lines = text.splitlines()
     cleaned = []
-    in_reasoning = False
-    reasoning_starters = (
+    pure_reasoning = (
         "the user wants",
         "let me analyze",
         "let's analyze",
         "i need to",
-        "first,",
-        "looking at",
-        "analysis:",
-        "conn logs:",
-        "historical context mentions",
-        "findings:",
+        "first i",
+        "looking at the",
         "output only",
         "no reasoning",
         "no preamble",
-        "return only",
-        "use historical",
+        "return only a",
+        "use historical context to",
     )
     for line in lines:
         stripped = line.strip()
         lower = stripped.lower()
-        if any(lower.startswith(s) for s in reasoning_starters):
-            in_reasoning = True
+        # Skip only pure planning / instruction-echo lines
+        if any(lower.startswith(s) for s in pure_reasoning):
             continue
-        if stripped.startswith(("-", "*", "•")) or re.match(r"^\d+[.)]\s", stripped):
-            in_reasoning = False
-            cleaned.append(line)
-            continue
-        if in_reasoning and not stripped:
-            continue
-        if not in_reasoning:
-            cleaned.append(line)
+        # Keep everything else (including "Findings:", "Historical context:", bullets, etc.)
+        cleaned.append(line)
 
     result = "\n".join(cleaned).strip()
     return result if result else text.strip()
@@ -342,19 +329,19 @@ def summarize(text, historical_context=""):
         return "No recent data."
     hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
     prompt = f"""Summarize these Zeek logs for a security analyst.
-Return ONLY a short bullet list of findings. No preamble.
-Compare against historical context when available.
+Return a clear bullet list of findings. You may use short section headers if helpful.
+Compare against historical context when available. No long reasoning preamble.
 
-{text[:8000]}{hist}"""
+{text[:10000]}{hist}"""
     try:
         r = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "Output only a concise bullet list of security findings. No reasoning, no instructions, no preamble. Use historical context to highlight deviations from baseline."},
+                {"role": "system", "content": "Output a concise bullet list of security findings. You may include short section headers such as Findings or Historical context. Do not include long internal reasoning or planning."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=800
+            max_tokens=1200
         )
         raw = r.choices[0].message.content or ""
         cleaned = strip_reasoning(raw)
