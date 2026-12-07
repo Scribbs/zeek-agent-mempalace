@@ -1,38 +1,131 @@
-# Zeek Agent with MemPalace Long-Term Memory
+<div align="center">
 
-Fork of [Scribbs/zeek-agent](https://github.com/Scribbs/zeek-agent) with **MemPalace** integration for persistent memory of network activity. This enables the agent to baseline normal traffic and surface true anomalies over time.
+# Zeek Agent
 
-## Key Addition: MemPalace
+**Multi-node vLLM (Ray) + MemPalace long-term memory + interactive Streamlit UI**
 
-[MemPalace](https://github.com/MemPalace/mempalace) provides local-first, verbatim long-term memory (wings / rooms / drawers + knowledge graph + semantic search). In this deployment:
+Near-real-time Zeek log summarization, network graphing, and temporal anomaly detection on a clustered DGX Spark (GB10) pair.
 
-- Each LLM summary is stored in MemPalace.
-- Before generating a new summary, the agent retrieves relevant historical context (same hosts, similar patterns, recent baselines).
-- The prompt includes that context so the model can compare the current window vs. history.
+</div>
 
-## Quick Start (same as original + MemPalace)
+## System Architecture
 
-1. Copy `.env.example` to `.env` and set your cluster IPs, HF_TOKEN, etc.
-2. Start the vLLM/Ray cluster as usual (`docker-compose.vllm.yml` + `start-vllm.sh`).
-3. Start the analysis stack (now includes MemPalace):
+![Zeek Agent Architecture](images/zeek-agent-architecture.jpg)
+
+The system continuously ingests network traffic via Zeek, analyzes recent windows with a large language model running across two DGX Spark nodes, stores every summary in long-term memory (MemPalace), and presents an interactive Streamlit UI with a live network graph, connection tables, notices, and a timeline of past analyses.
+
+### Components
+
+| Layer | Component | Role |
+|-------|-----------|------|
+| **Capture** | Zeek (host network) | Packet capture on the chosen interface; writes `conn.log`, `notice.log`, and other logs to a shared volume |
+| **Analysis UI** | Streamlit summarizer | Parses the last N minutes of logs, renders an interactive D3 network graph (internal / external / IPv6 zones), calls the LLM, and displays a timeline of stored summaries |
+| **Inference** | vLLM + Ray (2× GB10) | Serves `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` with tensor-parallel-size=2 via an OpenAI-compatible API |
+| **Long-term memory** | MemPalace MCP server | Stores every LLM summary as a drawer; retrieves historical context for the current top talkers so the model can compare against baseline |
+| **Orchestration** | `deploy.sh` + compose files | Brings up the Ray cluster, starts vLLM, optionally onboards NemoClaw/OpenShell, then starts the analysis stack |
+
+### Data Flow
+
+1. Zeek captures traffic and writes logs.
+2. The summarizer loads the recent window, extracts top hosts, and queries MemPalace for prior context.
+3. The current log snippet + historical context is sent to the vLLM endpoint.
+4. The model returns a concise bullet-list security summary.
+5. The summary is stored locally (`summaries.jsonl`) and written into MemPalace for future retrieval.
+6. The Streamlit UI refreshes every 5 minutes (configurable) and lets the operator scrub the timeline.
+
+## Quick Start
+
+### Prerequisites
+
+- Two DGX Spark (GB10) nodes on the same fabric (RoCE/Ethernet)
+- Docker + NVIDIA Container Toolkit on both
+- Hugging Face token with access to the Nemotron model
+- Zeek logs directory on the head node (or an NFS mount shared across nodes)
+
+### 1. Configure
 
 ```bash
-docker compose -f docker-compose.analysis.yml up -d --build
+cp .env.example .env
+# Edit .env — set HEAD_IP, NCCL_IF, HF_TOKEN, ZEEK_IFACE, MEMPALACE_TOKEN, etc.
 ```
 
-MemPalace data persists in the `mempalace-data` volume. The MCP endpoint is available inside the network at `http://mempalace:8080/mcp`.
+### 2. Deploy the full stack (head node)
 
-## How Memory Improves Anomaly Detection
+```bash
+chmod +x deploy.sh start-vllm.sh mempalace-init.sh
+./deploy.sh
+```
 
-- Stores past summaries and key observations.
-- Retrieves context for top talkers / unusual ports before summarizing.
-- Allows the model to say “this is 3× normal volume for this host” or “first time this external IP has been seen”.
+On the worker node (after the head is up):
 
-See the original repo for full deployment details of the Ray + vLLM + NemoClaw/OpenShell stack.
+```bash
+./deploy.sh --worker-only
+```
 
-## Files Changed
+The script:
 
-- `docker-compose.analysis.yml` — adds MemPalace service
-- `summarizer/app.py` — queries and writes to MemPalace
-- `summarizer/Dockerfile` — adds `httpx` for MCP/HTTP calls
-- `.env.example` — new `MEMPALACE_URL` variable
+1. Starts the Ray head
+2. Waits for the second GPU to join
+3. Launches vLLM inside the head container (`tensor-parallel-size=2`, Ray executor)
+4. Optionally onboards NemoClaw/OpenShell against the vLLM endpoint
+5. Starts the Zeek + MemPalace + Streamlit analysis stack
+
+### 3. Access the UI
+
+- **Streamlit UI**: `http://<head-ip>:8501`
+- **vLLM API**: `http://<head-ip>:8000/v1`
+- **MemPalace MCP**: `http://<head-ip>:8080/mcp` (bearer token required)
+
+## Configuration Reference
+
+Key environment variables (see `.env.example`):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HEAD_IP` | auto | Fabric IP of the Ray head |
+| `NCCL_IF` | `eth0` | Interface for NCCL/GLOO |
+| `VLLM_MODEL` | Nemotron 3.5 Super VL 120B NVFP4 | Model served by vLLM |
+| `ZEEK_IFACE` | `eth0` | Interface Zeek captures on |
+| `ZEEK_LOG_DIR` | `/opt/zeek/logs` | Host path mounted into both Zeek and the summarizer |
+| `REFRESH_SECONDS` | `300` | UI / summary refresh interval |
+| `LOG_WINDOW_MINUTES` | `15` | How far back to look in the logs |
+| `MEMPALACE_TOKEN` | `change-me-please` | Bearer token for the MemPalace MCP endpoint |
+| `MEMPALACE_URL` | `http://mempalace:8080/mcp` | Internal MCP endpoint used by the summarizer |
+
+## MemPalace Long-Term Memory
+
+MemPalace gives the agent persistent memory of network activity:
+
+- Every successful summary is filed as a drawer in the `zeek` wing / `summaries` room.
+- Before generating a new summary the agent retrieves the most relevant prior drawers for the current top talkers.
+- The historical context is injected into the prompt so the model can highlight deviations from baseline (new external IPs, unusual ports, volume changes, etc.).
+
+Data persists in the `mempalace-data` volume. The init script (`mempalace-init.sh`) ensures the palace path and Chroma collection exist on every start.
+
+## Project Layout
+
+```
+.
+├── deploy.sh                      # Full cluster bring-up
+├── start-vllm.sh                  # Launches vLLM inside the Ray head
+├── docker-compose.vllm.yml         # Ray head + worker profiles
+├── docker-compose.analysis.yml     # Zeek + MemPalace + Streamlit
+├── mempalace-init.sh              # Ensures palace + collection on start
+├── Dockerfile.vllm-ray             # Custom image with Ray pre-installed
+├── .env.example
+└── summarizer/
+    ├── Dockerfile
+    └── app.py                      # Streamlit app (graph, timeline, MemPalace, LLM)
+```
+
+## Related
+
+- Original Zeek agent (without MemPalace): [Scribbs/zeek-agent](https://github.com/Scribbs/zeek-agent)
+- [NemoClaw](https://docs.nvidia.com/nemoclaw/latest/)
+- [OpenShell](https://docs.nvidia.com/openshell/)
+- [Ray](https://docs.ray.io/)
+- [MemPalace](https://github.com/MemPalace/mempalace)
+
+---
+
+*Built for practical, on-premises network defense acceleration using NVIDIA DGX Spark, vLLM, and long-term agent memory.*
