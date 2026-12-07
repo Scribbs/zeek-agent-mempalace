@@ -145,10 +145,12 @@ def discover_logs():
     return sorted(names)
 
 def load_log(name):
-    """Load a Zeek log using the #fields header for column names."""
+    """Load a Zeek log. Returns (df, status, message).
+    status: 'fresh' (data in last WINDOW_MIN), 'stale' (older data only), 'empty' (no data).
+    """
     p = ZEEK_DIR / f"{name}.log"
     if not p.exists():
-        return pd.DataFrame(), f"{name}.log not found"
+        return pd.DataFrame(), "empty", f"{name}.log not found"
     try:
         text = p.read_text(errors="replace")
         fields = None
@@ -162,7 +164,7 @@ def load_log(name):
                 data_lines.append(line)
 
         if not data_lines:
-            return pd.DataFrame(), f"{name}.log has no data rows"
+            return pd.DataFrame(), "empty", f"{name}.log has no data rows"
 
         df = pd.read_csv(
             StringIO("\n".join(data_lines)),
@@ -174,18 +176,23 @@ def load_log(name):
         )
 
         if df.empty:
-            return df, f"{name}.log parsed empty"
+            return df, "empty", f"{name}.log parsed empty"
 
         if "ts" in df.columns:
             df["ts"] = pd.to_datetime(df["ts"], unit="s", errors="coerce")
             cutoff = naive_utcnow() - timedelta(minutes=WINDOW_MIN)
             recent = df[df["ts"] >= cutoff]
-            if recent.empty:
-                return df.tail(200), f"No rows in last {WINDOW_MIN} min; showing last 200"
-            return recent, None
-        return df, None
+            if not recent.empty:
+                return recent, "fresh", None
+            # Has older data
+            return df.tail(200), "stale", f"No rows in last {WINDOW_MIN} min; showing last 200"
+        # No timestamp column — treat as stale if any data
+        return df, "stale", None
     except Exception as e:
-        return pd.DataFrame(), f"Parse error on {name}.log: {e}"
+        return pd.DataFrame(), "empty", f"Parse error on {name}.log: {e}"
+
+def status_icon(status: str) -> str:
+    return {"fresh": "🟢", "stale": "🟡", "empty": "🔴"}.get(status, "⚪")
 
 def ip_zone(ip: str) -> str:
     ip = str(ip)
@@ -207,7 +214,7 @@ def build_d3_graph(df, max_edges=150, zone_filter=None):
         .agg(count=("id.orig_h", "size"))
         .reset_index()
         .sort_values("count", ascending=False)
-        .head(max_edges * 2)  # take more, then filter
+        .head(max_edges * 2)
     )
 
     nodes_dict = {}
@@ -336,17 +343,20 @@ def load_summaries(max_entries=200):
     entries.reverse()
     return entries
 
-def render_log_table(title: str, df: pd.DataFrame, err: str | None, prefer_cols: list[str], height=220):
-    st.subheader(title)
-    if err:
-        st.warning(err)
-    if not df.empty:
-        cols = [c for c in prefer_cols if c in df.columns]
-        if not cols:
-            cols = list(df.columns)[:8]
-        st.dataframe(df[cols].head(30), height=height)
-    else:
-        st.info("No data")
+def render_log_table(title: str, df: pd.DataFrame, status: str, msg: str | None, prefer_cols: list[str], height=220, expanded=False):
+    """Render a collapsible table with a freshness status light."""
+    icon = status_icon(status)
+    label = f"{icon} {title}"
+    with st.expander(label, expanded=expanded):
+        if msg:
+            st.caption(msg)
+        if not df.empty:
+            cols = [c for c in prefer_cols if c in df.columns]
+            if not cols:
+                cols = list(df.columns)[:8]
+            st.dataframe(df[cols].head(30), height=height)
+        else:
+            st.info("No data")
 
 # Sidebar controls
 with st.sidebar:
@@ -393,8 +403,8 @@ while True:
     with placeholder.container():
         all_logs = discover_logs()
         # Always handle conn and notice specially; everything else is extra
-        conn, conn_err = load_log("conn") if "conn" in all_logs else (pd.DataFrame(), "conn.log not found")
-        notice, notice_err = load_log("notice") if "notice" in all_logs else (pd.DataFrame(), "notice.log not found")
+        conn, conn_status, conn_msg = load_log("conn") if "conn" in all_logs else (pd.DataFrame(), "empty", "conn.log not found")
+        notice, notice_status, notice_msg = load_log("notice") if "notice" in all_logs else (pd.DataFrame(), "empty", "notice.log not found")
         extra_names = [n for n in all_logs if n not in ("conn", "notice")]
         extras = {name: load_log(name) for name in extra_names}
 
@@ -433,9 +443,11 @@ while True:
             render_log_table(
                 "Recent Connections",
                 conn,
-                conn_err,
+                conn_status,
+                conn_msg,
                 ["ts", "id.orig_h", "id.resp_h", "id.resp_p", "proto", "service", "orig_bytes", "resp_bytes", "conn_state"],
                 height=280,
+                expanded=True,
             )
             if not conn.empty and "id.orig_h" in conn.columns:
                 top = conn.groupby("id.orig_h").size().nlargest(8)
@@ -445,20 +457,21 @@ while True:
             render_log_table(
                 "Notices",
                 notice,
-                notice_err,
+                notice_status,
+                notice_msg,
                 ["ts", "note", "msg", "src", "dst", "p"],
                 height=280,
+                expanded=True,
             )
 
-        # All other logs — stacked vertically
+        # All other logs — stacked vertically, collapsible
         if extra_names:
             st.subheader("Additional Logs")
-            st.caption(f"Discovered {len(extra_names)} log(s) in {ZEEK_DIR}")
+            st.caption(f"Discovered {len(extra_names)} log(s) in {ZEEK_DIR}  ·  🟢 data in last {WINDOW_MIN} min  ·  🟡 older data only  ·  🔴 empty")
             for name in extra_names:
-                df, err = extras[name]
+                df, status, msg = extras[name]
                 prefer = PREFER_MAP.get(name, [])
-                render_log_table(name.upper(), df, err, prefer, height=260)
-                st.divider()
+                render_log_table(name.upper(), df, status, msg, prefer, height=260, expanded=False)
 
         # Build summary blob from all logs
         blob = ""
@@ -467,7 +480,7 @@ while True:
         if not notice.empty:
             blob += "NOTICES:\n" + notice.head(10).to_string() + "\n\n"
         for name in extra_names:
-            df, _ = extras[name]
+            df, _, _ = extras[name]
             if not df.empty:
                 blob += f"{name.upper()}:\n" + df.head(12).to_string() + "\n\n"
 
