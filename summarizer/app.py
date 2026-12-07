@@ -9,7 +9,9 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from streamlit_d3_network import st_d3_network, Node, Link, Zone
+from ipwhois import IPWhois
 import httpx
+from functools import lru_cache
 
 client = OpenAI(
     base_url=os.getenv("VLLM_BASE_URL", "http://host.docker.internal:8000/v1"),
@@ -173,6 +175,27 @@ def ip_zone(ip: str) -> str:
     if ip.startswith(("192.168.", "10.", "172.")):
         return "internal"
     return "external"
+
+@lru_cache(maxsize=256)
+def lookup_whois(ip: str) -> str:
+    """Return a short WHOIS organization / network name for an IP."""
+    try:
+        obj = IPWhois(ip)
+        result = obj.lookup_rdap(depth=1)
+        # Prefer network name or org
+        network = result.get("network") or {}
+        name = network.get("name") or network.get("handle") or ""
+        org = ""
+        for obj_item in (result.get("objects") or {}).values():
+            contact = obj_item.get("contact") or {}
+            if contact.get("name"):
+                org = contact["name"]
+                break
+        if name and org and name.lower() != org.lower():
+            return f"{name} ({org})"
+        return name or org or "Unknown"
+    except Exception:
+        return "Lookup failed"
 
 def build_d3_graph(df, max_edges=150, zone_filter=None):
     if df.empty or "id.orig_h" not in df.columns or "id.resp_h" not in df.columns:
@@ -390,16 +413,6 @@ while True:
                 height=280,
                 expanded=True,
             )
-            if not conn.empty and "id.orig_h" in conn.columns:
-                top = (
-                    conn.groupby("id.orig_h")
-                    .size()
-                    .nlargest(10)
-                    .reset_index(name="connections")
-                    .rename(columns={"id.orig_h": "source"})
-                )
-                st.subheader("Top Sources")
-                st.dataframe(top, hide_index=True, height=280)
 
         with c2:
             render_log_table(
@@ -411,6 +424,48 @@ while True:
                 height=280,
                 expanded=True,
             )
+
+        # Top Sources and External Destinations side by side
+        col_top, col_ext = st.columns(2)
+        with col_top:
+            if not conn.empty and "id.orig_h" in conn.columns:
+                top = (
+                    conn.groupby("id.orig_h")
+                    .size()
+                    .nlargest(10)
+                    .reset_index(name="connections")
+                    .rename(columns={"id.orig_h": "source"})
+                )
+                st.subheader("Top Sources")
+                st.dataframe(top, hide_index=True, height=280)
+            else:
+                st.subheader("Top Sources")
+                st.info("No data")
+
+        with col_ext:
+            st.subheader("External Destinations")
+            if not conn.empty and "id.resp_h" in conn.columns:
+                # Filter to external IPv4/IPv6 destinations
+                ext_mask = conn["id.resp_h"].astype(str).apply(lambda ip: ip_zone(ip) in ("external", "ipv6"))
+                ext_conn = conn[ext_mask]
+                if not ext_conn.empty:
+                    top_ext = (
+                        ext_conn.groupby("id.resp_h")
+                        .size()
+                        .nlargest(10)
+                        .reset_index(name="connections")
+                        .rename(columns={"id.resp_h": "destination"})
+                    )
+                    top_ext["whois"] = top_ext["destination"].apply(lookup_whois)
+                    st.dataframe(
+                        top_ext[["destination", "whois", "connections"]],
+                        hide_index=True,
+                        height=280,
+                    )
+                else:
+                    st.info("No external destinations in window")
+            else:
+                st.info("No data")
 
         if extra_names:
             st.subheader("Additional Logs")
