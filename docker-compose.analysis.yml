@@ -21,8 +21,9 @@ services:
     restart: unless-stopped
     volumes:
       - mempalace-data:/data
-    # Expose MCP over HTTP internally (adjust if needed)
-    command: ["python", "-m", "mempalace.mcp_server", "--transport", "http", "--host", "0.0.0.0", "--port", "8080"]
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      - MEMPALACE_MCP_HTTP_TOKEN=${MEMPALACE_TOKEN:-change-me-please}
     ports:
       - "8080:8080"
 
@@ -42,6 +43,7 @@ services:
       - REFRESH_SECONDS=${REFRESH_SECONDS:-300}
       - LOG_WINDOW_MINUTES=${LOG_WINDOW_MINUTES:-15}
       - MEMPALACE_URL=${MEMPALACE_URL:-http://mempalace:8080/mcp}
+      - MEMPALACE_TOKEN=${MEMPALACE_TOKEN:-change-me-please}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
