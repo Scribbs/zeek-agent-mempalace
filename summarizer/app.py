@@ -107,7 +107,7 @@ def extract_text_from_result(result) -> str:
         if t and t not in seen and len(t) > 10:
             seen.add(t)
             unique.append(t)
-    return "\n---\n".join(unique)[:2500]
+    return "\n---\n".join(unique)[:4000]
 
 def retrieve_context(hosts: list[str]) -> str:
     """Pull relevant historical context for the current hosts."""
@@ -315,10 +315,8 @@ def strip_reasoning(text: str) -> str:
     for line in lines:
         stripped = line.strip()
         lower = stripped.lower()
-        # Skip only pure planning / instruction-echo lines
         if any(lower.startswith(s) for s in pure_reasoning):
             continue
-        # Keep everything else (including "Findings:", "Historical context:", bullets, etc.)
         cleaned.append(line)
 
     result = "\n".join(cleaned).strip()
@@ -332,7 +330,7 @@ def summarize(text, historical_context=""):
 Return a clear bullet list of findings. You may use short section headers if helpful.
 Compare against historical context when available. No long reasoning preamble.
 
-{text[:10000]}{hist}"""
+{text[:12000]}{hist}"""
     try:
         r = client.chat.completions.create(
             model=MODEL,
@@ -341,7 +339,7 @@ Compare against historical context when available. No long reasoning preamble.
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=1200
+            max_tokens=2000
         )
         raw = r.choices[0].message.content or ""
         cleaned = strip_reasoning(raw)
@@ -499,7 +497,7 @@ while True:
 
         if historical:
             with st.expander("MemPalace historical context used"):
-                st.code(historical[:1500])
+                st.code(historical[:3000])
         else:
             with st.expander("MemPalace (no context retrieved)"):
                 st.caption(f"Queried hosts: {', '.join(top_hosts[:5]) if top_hosts else 'none'}")
