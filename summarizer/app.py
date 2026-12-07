@@ -24,7 +24,6 @@ REFRESH = int(os.getenv("REFRESH_SECONDS", "300"))  # 5 minutes default
 WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
 MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
-VLLM_BASE = os.getenv("VLLM_BASE_URL", "http://host.docker.internal:8000/v1").rstrip("/")
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -120,76 +119,6 @@ def retrieve_context(hosts: list[str]) -> str:
         "limit": 5
     })
     return extract_text_from_result(result)
-
-def check_vllm() -> tuple[bool, str]:
-    """Return (healthy, detail)."""
-    try:
-        with httpx.Client(timeout=5.0) as c:
-            r = c.get(f"{VLLM_BASE}/models")
-            if r.status_code == 200:
-                data = r.json()
-                models = [m.get("id", "?") for m in data.get("data", [])]
-                return True, f"OK — {', '.join(models[:2]) or 'no models listed'}"
-            return False, f"HTTP {r.status_code}"
-    except Exception as e:
-        return False, str(e)[:80]
-
-def check_mempalace() -> tuple[bool, str]:
-    if not mempalace_available():
-        return False, "disabled"
-    result = mempalace_call("mempalace_status", {})
-    if result is not None:
-        return True, "MCP reachable"
-    try:
-        base = MEMPALACE_URL.replace("/mcp", "")
-        with httpx.Client(timeout=4.0) as c:
-            r = c.get(f"{base}/healthz")
-            if r.status_code == 200:
-                return True, "healthz OK"
-    except Exception:
-        pass
-    return False, "unreachable"
-
-def check_zeek_logs() -> tuple[bool, str]:
-    conn = ZEEK_DIR / "conn.log"
-    if not ZEEK_DIR.exists():
-        return False, "log dir missing"
-    if not conn.exists():
-        return False, "conn.log missing"
-    try:
-        mtime = datetime.fromtimestamp(conn.stat().st_mtime, tz=timezone.utc)
-        age = (utcnow() - mtime).total_seconds()
-        if age < 300:
-            return True, f"fresh ({int(age)}s)"
-        return True, f"stale ({int(age/60)}m)"
-    except Exception as e:
-        return False, str(e)[:60]
-
-def check_summaries() -> tuple[bool, str]:
-    if not SUMMARIES_FILE.exists():
-        return False, "none yet"
-    try:
-        lines = sum(1 for _ in open(SUMMARIES_FILE))
-        return True, f"{lines} stored"
-    except Exception:
-        return False, "unreadable"
-
-def render_system_status():
-    """Sidebar status panel for the whole deployment."""
-    st.sidebar.header("System Status")
-    checks = [
-        ("vLLM", check_vllm),
-        ("MemPalace", check_mempalace),
-        ("Zeek logs", check_zeek_logs),
-        ("Timeline", check_summaries),
-    ]
-    for name, fn in checks:
-        ok, detail = fn()
-        icon = "✅" if ok else "❌"
-        color = "green" if ok else "red"
-        st.sidebar.markdown(f"{icon} **{name}**  —  <span style='color:{color}'>{detail}</span>", unsafe_allow_html=True)
-    if mempalace_available() and MEMPALACE_TOKEN:
-        st.sidebar.caption(f"MemPalace token length: {len(MEMPALACE_TOKEN)}")
 
 def load_log(name):
     """Load a Zeek log using the #fields header for column names."""
@@ -291,92 +220,48 @@ def build_d3_graph(df, max_edges=150):
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
-    """Extract the final structured answer."""
-    if not text:
-        return ""
-    if "</think>" in text.lower():
-        parts = re.split(r"</think>", text, flags=re.IGNORECASE)
-        text = parts[-1].strip()
-    for marker in ("## Findings", "##Findings", "Findings:", "## Historical Context", "Historical Context:"):
-        if marker in text:
-            idx = text.rfind(marker)
-            text = text[idx:].strip()
-            break
+    """Light cleanup only — do not truncate the summary."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"<reasoning>.*?</reasoning>", "", text, flags=re.DOTALL | re.IGNORECASE)
-
     lines = text.splitlines()
     cleaned = []
-    pure_reasoning = (
-        "the user wants",
-        "let me analyze",
-        "let's analyze",
-        "i need to",
-        "first i",
-        "looking at the",
+    skip_prefixes = (
         "output only",
         "no reasoning",
         "no preamble",
-        "return only a",
-        "use historical context to",
-        "keep it concise",
-        "structure:",
-        "or combine",
-        "make sure it's",
-        "do not stop early",
-        "let me parse",
+        "return only",
+        "use historical",
+        "let's analyze",
+        "analysis:",
     )
     for line in lines:
-        stripped = line.strip()
-        lower = stripped.lower()
-        if any(lower.startswith(s) for s in pure_reasoning):
+        lower = line.strip().lower()
+        if any(lower.startswith(p) for p in skip_prefixes):
             continue
         cleaned.append(line)
-
-    result = "\n".join(cleaned).strip()
-    return result if result else text.strip()
-
-def _llm_call(prompt: str, system: str) -> str:
-    r = client.chat.completions.create(
-        model=MODEL,
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0.1,
-        max_tokens=1200
-    )
-    raw = r.choices[0].message.content or ""
-    return strip_reasoning(raw)
+    return "\n".join(cleaned).strip()
 
 def summarize(text, historical_context=""):
     if not text.strip():
         return "No recent data."
+    hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
+    prompt = f"""Summarize these Zeek logs for a security analyst.
+Return ONLY a short bullet list of findings. No preamble.
+Compare against historical context when available.
+
+{text[:12000]}{hist}"""
     try:
-        findings_prompt = f"""List the key security findings from these Zeek logs as a short bullet list.
-No preamble. Start with ## Findings.
-
-{text[:10000]}"""
-        findings = _llm_call(
-            findings_prompt,
-            "Output only a concise bullet list of security findings. Start with ## Findings. No reasoning."
+        r = client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": "Output only a concise bullet list of security findings. No reasoning, no instructions, no preamble. Use historical context to highlight deviations from baseline."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=2000
         )
-
-        hist_prompt = f"""Compare the current Zeek activity against this historical context.
-Start with ## Historical Context.
-Bullet points only.
-
-Current logs:
-{text[:6000]}
-
-Historical context:
-{historical_context[:3000]}"""
-        historical = _llm_call(
-            hist_prompt,
-            "Output only a concise bullet list comparing current activity to the baseline. Start with ## Historical Context. No reasoning."
-        ) if historical_context else "## Historical Context\n- No historical context available yet."
-
-        return f"{findings}\n\n{historical}"
+        raw = r.choices[0].message.content or ""
+        cleaned = strip_reasoning(raw)
+        return cleaned if cleaned else raw
     except Exception as e:
         return f"LLM error: {e}"
 
@@ -413,9 +298,6 @@ def load_summaries(max_entries=200):
 
 # Sidebar controls
 with st.sidebar:
-    render_system_status()
-    st.divider()
-
     st.header("Graph Controls")
     layout = st.selectbox("Layout", ["force", "radial", "hierarchical", "grid", "community"], index=0)
     max_edges = st.slider("Max edges", 20, 300, 120, 10)
@@ -438,6 +320,14 @@ with st.sidebar:
     else:
         selected_idx = None
         st.caption("No past summaries yet")
+
+    if mempalace_available():
+        if MEMPALACE_TOKEN:
+            st.success(f"MemPalace memory enabled (token length: {len(MEMPALACE_TOKEN)})")
+        else:
+            st.warning("MemPalace enabled but no token set")
+    else:
+        st.info("MemPalace disabled (set MEMPALACE_URL)")
 
 placeholder = st.empty()
 while True:
@@ -526,7 +416,9 @@ while True:
                 if summary and not summary.startswith("LLM error") and summary != "No recent data.":
                     save_summary(summary)
                     top_str = ", ".join(top_hosts[:3]) if top_hosts else ""
-                    store_in_mempalace(summary, top_str)
+                    write_result = store_in_mempalace(summary, top_str)
+                    if write_result:
+                        st.caption(f"MemPalace write: {str(write_result)[:200]}")
 
         if historical:
             with st.expander("MemPalace historical context used"):
