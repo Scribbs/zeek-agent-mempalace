@@ -427,9 +427,8 @@ while True:
                 height=280,
             )
 
-        # Additional logs
+        # Additional logs — stacked vertically
         st.subheader("Additional Logs")
-        cols = st.columns(len(EXTRA_LOGS))
         prefer_map = {
             "weird": ["ts", "name", "id.orig_h", "id.resp_h", "notice", "peer"],
             "http": ["ts", "id.orig_h", "id.resp_h", "method", "host", "uri", "status_code", "user_agent"],
@@ -437,10 +436,10 @@ while True:
             "files": ["ts", "source", "id.orig_h", "id.resp_h", "mime_type", "filename", "total_bytes"],
             "ssl": ["ts", "id.orig_h", "id.resp_h", "server_name", "version", "cipher", "validation_status"],
         }
-        for col, name in zip(cols, EXTRA_LOGS):
+        for name in EXTRA_LOGS:
             df, err = extras[name]
-            with col:
-                render_log_table(name.upper(), df, err, prefer_map.get(name, []), height=200)
+            render_log_table(name.upper(), df, err, prefer_map.get(name, []), height=260)
+            st.divider()
 
         # Build summary blob from all logs
         blob = ""
