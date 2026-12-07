@@ -450,8 +450,15 @@ while True:
                 expanded=True,
             )
             if not conn.empty and "id.orig_h" in conn.columns:
-                top = conn.groupby("id.orig_h").size().nlargest(8)
-                st.write("Top sources:", top.to_dict())
+                top = (
+                    conn.groupby("id.orig_h")
+                    .size()
+                    .nlargest(10)
+                    .reset_index(name="connections")
+                    .rename(columns={"id.orig_h": "source"})
+                )
+                st.subheader("Top Sources")
+                st.dataframe(top, hide_index=True, height=280)
 
         with c2:
             render_log_table(
