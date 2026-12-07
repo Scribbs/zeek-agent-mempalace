@@ -24,6 +24,7 @@ REFRESH = int(os.getenv("REFRESH_SECONDS", "300"))  # 5 minutes default
 WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
 MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
+VLLM_BASE = os.getenv("VLLM_BASE_URL", "http://host.docker.internal:8000/v1").rstrip("/")
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -119,6 +120,78 @@ def retrieve_context(hosts: list[str]) -> str:
         "limit": 5
     })
     return extract_text_from_result(result)
+
+def check_vllm() -> tuple[bool, str]:
+    """Return (healthy, detail)."""
+    try:
+        with httpx.Client(timeout=5.0) as c:
+            r = c.get(f"{VLLM_BASE}/models")
+            if r.status_code == 200:
+                data = r.json()
+                models = [m.get("id", "?") for m in data.get("data", [])]
+                return True, f"OK — {', '.join(models[:2]) or 'no models listed'}"
+            return False, f"HTTP {r.status_code}"
+    except Exception as e:
+        return False, str(e)[:80]
+
+def check_mempalace() -> tuple[bool, str]:
+    if not mempalace_available():
+        return False, "disabled"
+    # Lightweight probe
+    result = mempalace_call("mempalace_status", {})
+    if result is not None:
+        return True, "MCP reachable"
+    # Fallback healthz if present
+    try:
+        base = MEMPALACE_URL.replace("/mcp", "")
+        with httpx.Client(timeout=4.0) as c:
+            r = c.get(f"{base}/healthz")
+            if r.status_code == 200:
+                return True, "healthz OK"
+    except Exception:
+        pass
+    return False, "unreachable"
+
+def check_zeek_logs() -> tuple[bool, str]:
+    conn = ZEEK_DIR / "conn.log"
+    if not ZEEK_DIR.exists():
+        return False, "log dir missing"
+    if not conn.exists():
+        return False, "conn.log missing"
+    try:
+        mtime = datetime.fromtimestamp(conn.stat().st_mtime, tz=timezone.utc)
+        age = (utcnow() - mtime).total_seconds()
+        if age < 300:
+            return True, f"fresh ({int(age)}s)"
+        return True, f"stale ({int(age/60)}m)"
+    except Exception as e:
+        return False, str(e)[:60]
+
+def check_summaries() -> tuple[bool, str]:
+    if not SUMMARIES_FILE.exists():
+        return False, "none yet"
+    try:
+        lines = sum(1 for _ in open(SUMMARIES_FILE))
+        return True, f"{lines} stored"
+    except Exception:
+        return False, "unreadable"
+
+def render_system_status():
+    """Sidebar status panel for the whole deployment."""
+    st.sidebar.header("System Status")
+    checks = [
+        ("vLLM", check_vllm),
+        ("MemPalace", check_mempalace),
+        ("Zeek logs", check_zeek_logs),
+        ("Timeline", check_summaries),
+    ]
+    for name, fn in checks:
+        ok, detail = fn()
+        icon = "✅" if ok else "❌"
+        color = "green" if ok else "red"
+        st.sidebar.markdown(f"{icon} **{name}**  —  <span style='color:{color}'>{detail}</span>", unsafe_allow_html=True)
+    if mempalace_available() and MEMPALACE_TOKEN:
+        st.sidebar.caption(f"MemPalace token length: {len(MEMPALACE_TOKEN)}")
 
 def load_log(name):
     """Load a Zeek log using the #fields header for column names."""
@@ -223,7 +296,6 @@ def strip_reasoning(text: str) -> str:
     """Aggressively remove internal reasoning / planning so only the final findings remain."""
     if not text:
         return ""
-    # Remove <think> blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<reasoning>.*?</reasoning>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -250,11 +322,9 @@ def strip_reasoning(text: str) -> str:
     for line in lines:
         stripped = line.strip()
         lower = stripped.lower()
-        # Skip obvious reasoning / planning lines
         if any(lower.startswith(s) for s in reasoning_starters):
             in_reasoning = True
             continue
-        # If we hit a bullet or numbered finding, stop treating as reasoning
         if stripped.startswith(("-", "*", "•")) or re.match(r"^\d+[.)]\s", stripped):
             in_reasoning = False
             cleaned.append(line)
@@ -265,7 +335,6 @@ def strip_reasoning(text: str) -> str:
             cleaned.append(line)
 
     result = "\n".join(cleaned).strip()
-    # If nothing left, fall back to the original (better than empty)
     return result if result else text.strip()
 
 def summarize(text, historical_context=""):
@@ -326,6 +395,9 @@ def load_summaries(max_entries=200):
 
 # Sidebar controls
 with st.sidebar:
+    render_system_status()
+    st.divider()
+
     st.header("Graph Controls")
     layout = st.selectbox("Layout", ["force", "radial", "hierarchical", "grid", "community"], index=0)
     max_edges = st.slider("Max edges", 20, 300, 120, 10)
@@ -348,14 +420,6 @@ with st.sidebar:
     else:
         selected_idx = None
         st.caption("No past summaries yet")
-
-    if mempalace_available():
-        if MEMPALACE_TOKEN:
-            st.success(f"MemPalace memory enabled (token length: {len(MEMPALACE_TOKEN)})")
-        else:
-            st.warning("MemPalace enabled but no token set")
-    else:
-        st.info("MemPalace disabled (set MEMPALACE_URL)")
 
 placeholder = st.empty()
 while True:
@@ -444,7 +508,7 @@ while True:
                 if summary and not summary.startswith("LLM error") and summary != "No recent data.":
                     save_summary(summary)
                     top_str = ", ".join(top_hosts[:3]) if top_hosts else ""
-                    store_in_mempalace(summary, top_str)  # silent
+                    store_in_mempalace(summary, top_str)
 
         if historical:
             with st.expander("MemPalace historical context used"):
