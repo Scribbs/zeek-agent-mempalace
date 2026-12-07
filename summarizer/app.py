@@ -77,6 +77,37 @@ def store_in_mempalace(summary: str, top_talkers: str = ""):
         "source": "zeek-summarizer"
     })
 
+def extract_text_from_result(result) -> str:
+    """Best-effort extraction of text from various MCP result shapes."""
+    if not result:
+        return ""
+    texts = []
+    def walk(obj):
+        if isinstance(obj, str):
+            texts.append(obj)
+        elif isinstance(obj, dict):
+            # Common MCP content shapes
+            if "text" in obj and isinstance(obj["text"], str):
+                texts.append(obj["text"])
+            if "content" in obj:
+                walk(obj["content"])
+            for v in obj.values():
+                if v is not obj:
+                    walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+    walk(result)
+    # Deduplicate while preserving order
+    seen = set()
+    unique = []
+    for t in texts:
+        t = t.strip()
+        if t and t not in seen and len(t) > 10:
+            seen.add(t)
+            unique.append(t)
+    return "\n---\n".join(unique)[:2500]
+
 def retrieve_context(hosts: list[str]) -> str:
     """Pull relevant historical context for the current hosts."""
     if not mempalace_available() or not hosts:
@@ -87,19 +118,7 @@ def retrieve_context(hosts: list[str]) -> str:
         "wing": "zeek",
         "limit": 5
     })
-    if not result:
-        return ""
-    # Extract text from typical MCP result shape
-    try:
-        if isinstance(result, dict) and "content" in result:
-            texts = []
-            for item in result["content"]:
-                if isinstance(item, dict) and "text" in item:
-                    texts.append(item["text"])
-            return "\n".join(texts)[:2000]
-        return str(result)[:2000]
-    except Exception:
-        return ""
+    return extract_text_from_result(result)
 
 def load_log(name):
     """Load a Zeek log using the #fields header for column names."""
@@ -400,6 +419,11 @@ while True:
         if historical:
             with st.expander("MemPalace historical context used"):
                 st.code(historical[:1500])
+        else:
+            with st.expander("MemPalace (no context retrieved)"):
+                st.caption(f"Queried hosts: {', '.join(top_hosts[:5]) if top_hosts else 'none'}")
+                raw = mempalace_call("mempalace_search", {"query": " ".join(top_hosts[:3]) or "zeek", "wing": "zeek", "limit": 3}) if mempalace_available() else None
+                st.code(str(raw)[:1000] if raw else "(empty result)")
 
         st.caption(
             f"Updated {datetime.now().strftime('%H:%M:%S')}  |  "
