@@ -220,26 +220,53 @@ def build_d3_graph(df, max_edges=150):
     return list(nodes_dict.values()), links, zones
 
 def strip_reasoning(text: str) -> str:
-    """Light cleanup only — do not truncate the summary."""
+    """Aggressively remove internal reasoning / planning so only the final findings remain."""
+    if not text:
+        return ""
+    # Remove <think> blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    # Remove leading instruction echoes if the model repeated the prompt
+    text = re.sub(r"<reasoning>.*?</reasoning>", "", text, flags=re.DOTALL | re.IGNORECASE)
+
     lines = text.splitlines()
     cleaned = []
-    skip_prefixes = (
+    in_reasoning = False
+    reasoning_starters = (
+        "the user wants",
+        "let me analyze",
+        "let's analyze",
+        "i need to",
+        "first,",
+        "looking at",
+        "analysis:",
+        "conn logs:",
+        "historical context mentions",
+        "findings:",
         "output only",
         "no reasoning",
         "no preamble",
         "return only",
         "use historical",
-        "let's analyze",
-        "analysis:",
     )
     for line in lines:
-        lower = line.strip().lower()
-        if any(lower.startswith(p) for p in skip_prefixes):
+        stripped = line.strip()
+        lower = stripped.lower()
+        # Skip obvious reasoning / planning lines
+        if any(lower.startswith(s) for s in reasoning_starters):
+            in_reasoning = True
             continue
-        cleaned.append(line)
-    return "\n".join(cleaned).strip()
+        # If we hit a bullet or numbered finding, stop treating as reasoning
+        if stripped.startswith(("-", "*", "•")) or re.match(r"^\d+[.)]\s", stripped):
+            in_reasoning = False
+            cleaned.append(line)
+            continue
+        if in_reasoning and not stripped:
+            continue
+        if not in_reasoning:
+            cleaned.append(line)
+
+    result = "\n".join(cleaned).strip()
+    # If nothing left, fall back to the original (better than empty)
+    return result if result else text.strip()
 
 def summarize(text, historical_context=""):
     if not text.strip():
@@ -417,9 +444,7 @@ while True:
                 if summary and not summary.startswith("LLM error") and summary != "No recent data.":
                     save_summary(summary)
                     top_str = ", ".join(top_hosts[:3]) if top_hosts else ""
-                    write_result = store_in_mempalace(summary, top_str)
-                    if write_result:
-                        st.caption(f"MemPalace write: {str(write_result)[:200]}")
+                    store_in_mempalace(summary, top_str)  # silent
 
         if historical:
             with st.expander("MemPalace historical context used"):
