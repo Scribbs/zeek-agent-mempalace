@@ -28,6 +28,10 @@ MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
 def utcnow():
     return datetime.now(timezone.utc)
 
+def naive_utcnow():
+    """Naive UTC datetime for comparison with timezone-naive pandas columns."""
+    return datetime.utcnow()
+
 st.set_page_config(page_title="Zeek Summary", layout="wide")
 st.title("Zeek Near-Real-Time Summary")
 st.caption("Powered by NemoClaw / OpenShell + vLLM + MemPalace")
@@ -131,7 +135,8 @@ def load_log(name):
 
         if "ts" in df.columns:
             df["ts"] = pd.to_datetime(df["ts"], unit="s", errors="coerce")
-            cutoff = utcnow() - timedelta(minutes=WINDOW_MIN)
+            # Use naive UTC for comparison with timezone-naive pandas column
+            cutoff = naive_utcnow() - timedelta(minutes=WINDOW_MIN)
             recent = df[df["ts"] >= cutoff]
             if recent.empty:
                 return df.tail(200), f"No rows in last {WINDOW_MIN} min; showing last 200"
