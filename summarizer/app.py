@@ -25,6 +25,9 @@ WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
 MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
 
+# Logs to include in the summary (beyond conn / notice)
+EXTRA_LOGS = ["weird", "http", "dns", "files", "ssl"]
+
 def utcnow():
     return datetime.now(timezone.utc)
 
@@ -246,9 +249,10 @@ def summarize(text, historical_context=""):
     hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
     prompt = f"""Summarize these Zeek logs for a security analyst.
 Return ONLY a short bullet list of findings. No preamble.
+Cover connections, notices, weird activity, HTTP, DNS, files, and SSL when present.
 Compare against historical context when available.
 
-{text[:12000]}{hist}"""
+{text[:14000]}{hist}"""
     try:
         r = client.chat.completions.create(
             model=MODEL,
@@ -296,6 +300,18 @@ def load_summaries(max_entries=200):
     entries.reverse()
     return entries
 
+def render_log_table(title: str, df: pd.DataFrame, err: str | None, prefer_cols: list[str], height=220):
+    st.subheader(title)
+    if err:
+        st.warning(err)
+    if not df.empty:
+        cols = [c for c in prefer_cols if c in df.columns]
+        if not cols:
+            cols = list(df.columns)[:8]
+        st.dataframe(df[cols].head(30), height=height)
+    else:
+        st.info("No data")
+
 # Sidebar controls
 with st.sidebar:
     st.header("Graph Controls")
@@ -334,6 +350,7 @@ while True:
     with placeholder.container():
         conn, conn_err = load_log("conn")
         notice, notice_err = load_log("notice")
+        extras = {name: load_log(name) for name in EXTRA_LOGS}
 
         st.subheader("Network Graph")
         st.caption("Drag nodes to pin · Search with / · Zones: blue=internal, orange=external, purple=IPv6")
@@ -362,39 +379,51 @@ while True:
 
         c1, c2 = st.columns(2)
         with c1:
-            st.subheader("Recent Connections")
-            if conn_err:
-                st.warning(conn_err)
-            if not conn.empty:
-                prefer = ["ts", "id.orig_h", "id.resp_h", "id.resp_p", "proto", "service", "orig_bytes", "resp_bytes", "conn_state"]
-                cols = [c for c in prefer if c in conn.columns]
-                if not cols:
-                    cols = list(conn.columns)[:8]
-                st.dataframe(conn[cols].head(40), height=280)
-                if "id.orig_h" in conn.columns:
-                    top = conn.groupby("id.orig_h").size().nlargest(8)
-                    st.write("Top sources:", top.to_dict())
-            else:
-                st.info("No connection data")
+            render_log_table(
+                "Recent Connections",
+                conn,
+                conn_err,
+                ["ts", "id.orig_h", "id.resp_h", "id.resp_p", "proto", "service", "orig_bytes", "resp_bytes", "conn_state"],
+                height=280,
+            )
+            if not conn.empty and "id.orig_h" in conn.columns:
+                top = conn.groupby("id.orig_h").size().nlargest(8)
+                st.write("Top sources:", top.to_dict())
 
         with c2:
-            st.subheader("Notices")
-            if notice_err:
-                st.warning(notice_err)
-            if not notice.empty:
-                prefer = ["ts", "note", "msg", "src", "dst", "p"]
-                cols = [c for c in prefer if c in notice.columns]
-                if not cols:
-                    cols = list(notice.columns)[:6]
-                st.dataframe(notice[cols].head(20), height=280)
-            else:
-                st.info("No notice data")
+            render_log_table(
+                "Notices",
+                notice,
+                notice_err,
+                ["ts", "note", "msg", "src", "dst", "p"],
+                height=280,
+            )
 
+        # Additional logs
+        st.subheader("Additional Logs")
+        cols = st.columns(len(EXTRA_LOGS))
+        prefer_map = {
+            "weird": ["ts", "name", "id.orig_h", "id.resp_h", "notice", "peer"],
+            "http": ["ts", "id.orig_h", "id.resp_h", "method", "host", "uri", "status_code", "user_agent"],
+            "dns": ["ts", "id.orig_h", "id.resp_h", "query", "qtype_name", "rcode_name", "answers"],
+            "files": ["ts", "source", "id.orig_h", "id.resp_h", "mime_type", "filename", "total_bytes"],
+            "ssl": ["ts", "id.orig_h", "id.resp_h", "server_name", "version", "cipher", "validation_status"],
+        }
+        for col, name in zip(cols, EXTRA_LOGS):
+            df, err = extras[name]
+            with col:
+                render_log_table(name.upper(), df, err, prefer_map.get(name, []), height=200)
+
+        # Build summary blob from all logs
         blob = ""
         if not conn.empty:
-            blob += "CONN:\n" + conn.head(40).to_string() + "\n"
+            blob += "CONN:\n" + conn.head(30).to_string() + "\n\n"
         if not notice.empty:
-            blob += "NOTICES:\n" + notice.head(10).to_string() + "\n"
+            blob += "NOTICES:\n" + notice.head(10).to_string() + "\n\n"
+        for name in EXTRA_LOGS:
+            df, _ = extras[name]
+            if not df.empty:
+                blob += f"{name.upper()}:\n" + df.head(15).to_string() + "\n\n"
 
         # Extract top hosts for memory retrieval
         top_hosts = []
