@@ -168,14 +168,16 @@ def load_log(name):
 
 def ip_zone(ip: str) -> str:
     ip = str(ip)
-    if ip.startswith(("192.168.", "10.", "172.")):
-        return "internal"
     if ":" in ip:
         return "ipv6"
+    if ip.startswith(("192.168.", "10.", "172.")):
+        return "internal"
     return "external"
 
-def build_d3_graph(df, max_edges=150):
-    """Build nodes/links with zones for streamlit-d3-network."""
+def build_d3_graph(df, max_edges=150, zone_filter=None):
+    """Build nodes/links with zones for streamlit-d3-network.
+    zone_filter: set of zone names to include (None = all).
+    """
     if df.empty or "id.orig_h" not in df.columns or "id.resp_h" not in df.columns:
         return [], [], []
 
@@ -184,7 +186,7 @@ def build_d3_graph(df, max_edges=150):
         .agg(count=("id.orig_h", "size"))
         .reset_index()
         .sort_values("count", ascending=False)
-        .head(max_edges)
+        .head(max_edges * 2)  # take more, then filter
     )
 
     nodes_dict = {}
@@ -194,9 +196,16 @@ def build_d3_graph(df, max_edges=150):
         src, dst = str(row["id.orig_h"]), str(row["id.resp_h"])
         count = int(row["count"])
 
-        for ip in (src, dst):
+        src_zone = ip_zone(src)
+        dst_zone = ip_zone(dst)
+
+        # Skip edge if either endpoint is filtered out
+        if zone_filter is not None:
+            if src_zone not in zone_filter or dst_zone not in zone_filter:
+                continue
+
+        for ip, zone in ((src, src_zone), (dst, dst_zone)):
             if ip not in nodes_dict:
-                zone = ip_zone(ip)
                 nodes_dict[ip] = Node(
                     id=ip,
                     label=ip,
@@ -214,11 +223,18 @@ def build_d3_graph(df, max_edges=150):
             )
         )
 
-    zones = [
-        Zone(name="internal", label="Internal", color="#4da6ff"),
-        Zone(name="external", label="External", color="#ff8a65"),
+        if len(links) >= max_edges:
+            break
+
+    all_zones = [
+        Zone(name="internal", label="Internal (IPv4)", color="#4da6ff"),
+        Zone(name="external", label="External (IPv4)", color="#ff8a65"),
         Zone(name="ipv6", label="IPv6", color="#b388ff"),
     ]
+    if zone_filter is not None:
+        zones = [z for z in all_zones if z.name in zone_filter]
+    else:
+        zones = all_zones
 
     return list(nodes_dict.values()), links, zones
 
@@ -317,6 +333,13 @@ with st.sidebar:
     st.header("Graph Controls")
     layout = st.selectbox("Layout", ["force", "radial", "hierarchical", "grid", "community"], index=0)
     max_edges = st.slider("Max edges", 20, 300, 120, 10)
+    zone_options = ["internal", "external", "ipv6"]
+    zone_filter = st.multiselect(
+        "Show zones",
+        zone_options,
+        default=zone_options,
+        help="internal = private IPv4, external = public IPv4, ipv6 = IPv6",
+    )
     show_hulls = st.checkbox("Show zone hulls", value=True)
     show_particles = st.checkbox("Animate edge particles", value=True)
     show_search = st.checkbox("Show search", value=True)
@@ -353,10 +376,15 @@ while True:
         extras = {name: load_log(name) for name in EXTRA_LOGS}
 
         st.subheader("Network Graph")
-        st.caption("Drag nodes to pin · Search with / · Zones: blue=internal, orange=external, purple=IPv6")
+        st.caption("Drag nodes to pin · Search with / · Zones: blue=internal IPv4, orange=external IPv4, purple=IPv6")
 
         if not conn.empty:
-            nodes, links, zones = build_d3_graph(conn, max_edges=max_edges)
+            active_zones = set(zone_filter) if zone_filter else set()
+            nodes, links, zones = build_d3_graph(
+                conn,
+                max_edges=max_edges,
+                zone_filter=active_zones if active_zones else None,
+            )
             if nodes and links:
                 highlight = [highlight_ip] if highlight_ip else None
                 result = st_d3_network(
@@ -373,7 +401,7 @@ while True:
                 if result and result.get("selected_node"):
                     st.info(f"Selected: {result['selected_node'].get('label', '')}")
             else:
-                st.info("Not enough connection data for a graph")
+                st.info("No connections match the selected zones")
         else:
             st.info("No connection data for graph")
 
