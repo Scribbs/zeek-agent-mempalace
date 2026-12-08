@@ -1,5 +1,6 @@
 # Zeek analysis stack (summarizer UI) + MemPalace memory
-# Points at the vLLM endpoint started by docker-compose.vllm.yml
+# Points at the vLLM endpoint started by docker-compose.vllm-single.yml (single-node)
+# or docker-compose.vllm.yml (multi-node).
 
 services:
   zeek:
@@ -40,7 +41,8 @@ services:
       - summarizer-data:/app/data
     environment:
       - VLLM_BASE_URL=${VLLM_BASE_URL:-http://host.docker.internal:8000/v1}
-      - MODEL=${VLLM_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4}
+      # Single-node branch default: Lightning 30B (matches docker-compose.vllm-single.yml)
+      - MODEL=${VLLM_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4}
       - VLLM_API_KEY=${VLLM_API_KEY:-not-needed}
       - REFRESH_SECONDS=${REFRESH_SECONDS:-300}
       - LOG_WINDOW_MINUTES=${LOG_WINDOW_MINUTES:-15}
