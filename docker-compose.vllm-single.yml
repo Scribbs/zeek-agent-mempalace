@@ -22,7 +22,8 @@ services:
       - NVIDIA_VISIBLE_DEVICES=all
     volumes:
       - ${HF_CACHE:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
-    # Image ENTRYPOINT is already "vllm", so command starts with "serve"
+    # Explicit entrypoint + command to avoid CLI parsing issues with the image's default ENTRYPOINT
+    entrypoint: ["vllm"]
     command:
       - serve
       - ${VLLM_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4}
