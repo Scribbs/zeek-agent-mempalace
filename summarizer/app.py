@@ -23,6 +23,9 @@ ZEEK_DIR = Path("/zeek/logs")
 DATA_DIR = Path("/app/data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SUMMARIES_FILE = DATA_DIR / "summaries.jsonl"
+FULL_MD = DATA_DIR / "latest_full.md"
+FULL_DIR = DATA_DIR / "full_summaries"
+FULL_DIR.mkdir(parents=True, exist_ok=True)
 REFRESH = int(os.getenv("REFRESH_SECONDS", "300"))  # 5 minutes default
 WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
@@ -350,7 +353,16 @@ Requirements:
         )
         raw = r.choices[0].message.content or ""
         cleaned = strip_reasoning(raw)
-        return cleaned if cleaned else raw
+        final = cleaned if cleaned else raw
+        # Persist full model output (reasoning + final) for the UI expander
+        try:
+            ts = utcnow().strftime("%Y%m%dT%H%M%SZ")
+            md = f"# Zeek Summary — {ts}\n\n## Cleaned (shown in UI)\n\n{final}\n\n## Full model output\n\n{raw}\n"
+            FULL_MD.write_text(md)
+            (FULL_DIR / f"summary_{ts}.md").write_text(md)
+        except Exception:
+            pass
+        return final
     except Exception as e:
         return f"LLM error: {e}"
 
@@ -542,6 +554,16 @@ while True:
             with st.spinner("Summarizing..."):
                 summary = summarize(blob, historical)
                 st.markdown(summary)
+                # Full model output (reasoning + details) in a dropdown
+                if FULL_MD.exists():
+                    with st.expander("Full model output (reasoning + details)", expanded=False):
+                        st.markdown(FULL_MD.read_text())
+                        st.download_button(
+                            "Download full summary (.md)",
+                            FULL_MD.read_text(),
+                            file_name=FULL_MD.name,
+                            mime="text/markdown",
+                        )
                 if summary and not summary.startswith("LLM error") and summary != "No recent data.":
                     save_summary(summary)
                     top_str = ", ".join(top_hosts[:3]) if top_hosts else ""
