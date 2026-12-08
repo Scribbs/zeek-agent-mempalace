@@ -17,17 +17,8 @@ services:
       - ZEEK_WORKERS=${ZEEK_WORKERS:-8}
     volumes:
       - ${ZEEK_LOG_DIR:-/opt/zeek/logs}:/usr/local/zeek/logs
-    command: >
-      bash -c '
-        IFACE="$${ZEEK_IFACE:-wlP9s9}"
-        N="$${ZEEK_WORKERS:-8}"
-        echo "Starting $$N AF_PACKET workers on $$IFACE (512MB buffers)"
-        for i in $$(seq 1 $$N); do
-          zeek -i af_packet::$$IFACE local \
-            -e "redef AF_Packet::buffer_size = 512*1024*1024; redef AF_Packet::enable_fanout = T;" &
-        done
-        wait
-      '
+      - ./zeek-start.sh:/zeek-start.sh:ro
+    entrypoint: ["/bin/bash", "/zeek-start.sh"]
 
   mempalace:
     image: ghcr.io/mempalace/mempalace:latest
