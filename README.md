@@ -24,7 +24,7 @@ The system continuously ingests network traffic via Zeek, analyzes recent window
 | Layer | Component | Role |
 |-------|-----------|------|
 | **Capture** | Zeek (host network) | Packet capture on the chosen interface; writes `conn.log`, `notice.log`, and other logs to a shared volume |
-| **Analysis UI** | Streamlit summarizer | Parses the last N minutes of logs, renders an interactive D3 network graph (internal / external / IPv6 zones), calls the LLM, and displays a timeline of stored summaries |
+| **Analysis UI** | Streamlit summarizer | Parses the last N minutes of logs, renders an interactive D3 network graph (internal / external / IPv6 zones), calls the LLM for Findings + MITRE ATT&CK mappings, and displays a timeline of stored summaries |
 | **Inference** | vLLM | Serves an OpenAI-compatible endpoint (multi-node: 120B Super on Ray TP=2; single-node: Lightning 30B-A3B) |
 | **Long-term memory** | MemPalace MCP server | Stores every LLM summary as a drawer; retrieves historical context for the current top talkers so the model can compare against baseline |
 | **Orchestration** | `deploy.sh` / `deploy-single.sh` + compose files | Brings up vLLM (and optionally NemoClaw/OpenShell), then starts the analysis stack |
@@ -34,9 +34,16 @@ The system continuously ingests network traffic via Zeek, analyzes recent window
 1. Zeek captures traffic and writes logs.
 2. The summarizer loads the recent window, extracts top hosts, and queries MemPalace for prior context.
 3. The current log snippet + historical context is sent to the vLLM endpoint.
-4. The model returns a concise bullet-list security summary.
+4. The model returns a structured security summary with Findings and MITRE ATT&CK technique mappings.
 5. The summary is stored locally (`summaries.jsonl`) and written into MemPalace for future retrieval.
 6. The Streamlit UI refreshes every 5 minutes (configurable) and lets the operator scrub the timeline.
+
+### Analysis Output
+
+Each LLM summary is structured for operational use:
+
+- **Findings** — concise bullets covering connection patterns, notices, protocol anomalies, unusual ports, one-way (S0) flows, and other notable activity across all available Zeek logs.
+- **MITRE ATT&CK Mapping** — for significant findings, the model maps observed behavior to relevant ATT&CK tactics and techniques (ID + name), using its knowledge of the framework and common external indicators. Historical context from MemPalace is used to highlight deviations from baseline.
 
 ## Quick Start
 
