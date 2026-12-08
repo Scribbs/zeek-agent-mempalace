@@ -11,9 +11,21 @@ services:
       - NET_ADMIN
       - NET_RAW
     working_dir: /usr/local/zeek/logs
-    command: zeek -i ${ZEEK_IFACE:-eth0} local
+    environment:
+      - ZEEK_IFACE=${ZEEK_IFACE:-wlP9s9}
+      - ZEEK_WORKERS=${ZEEK_WORKERS:-4}
     volumes:
       - ${ZEEK_LOG_DIR:-/opt/zeek/logs}:/usr/local/zeek/logs
+    command: >
+      bash -c '
+        IFACE="$${ZEEK_IFACE:-wlP9s9}"
+        N="$${ZEEK_WORKERS:-4}"
+        echo "Starting $$N AF_PACKET workers on $$IFACE"
+        for i in $$(seq 1 $$N); do
+          zeek -i af_packet::$$IFACE local &
+        done
+        wait
+      '
 
   mempalace:
     image: ghcr.io/mempalace/mempalace:latest
