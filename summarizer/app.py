@@ -324,20 +324,29 @@ def summarize(text, historical_context=""):
         return "No recent data."
     hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
     prompt = f"""Summarize these Zeek logs for a security analyst.
-Return ONLY a short bullet list of findings. No preamble.
-Cover all available log types.
-Compare against historical context when available.
+
+Requirements:
+- Return a concise structured summary with two sections:
+  ## Findings
+  - Bullet list of notable security observations (cover all log types: conn, notice, weird, http, dns, files, ssl, etc.).
+  - Call out unusual ports, one-way flows (S0), high volume, rare destinations, protocol anomalies.
+  ## MITRE ATT&CK Mapping
+  - For each significant finding, list potential MITRE ATT&CK techniques (tactic + technique ID + name) that the observed behavior could map to.
+  - Base mappings on the model's knowledge of ATT&CK and common threat behaviors.
+  - If external IPs or domains appear, note any known associations from training knowledge (e.g., CDN, cloud provider, known malware C2 patterns) when relevant.
+- Compare against the provided historical context when available and highlight deviations.
+- No long reasoning or preamble. Keep it analyst-ready.
 
 {text[:16000]}{hist}"""
     try:
         r = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "Output only a concise bullet list of security findings. No reasoning, no instructions, no preamble."},
+                {"role": "system", "content": "You are a cybersecurity analyst. Output a concise Findings section followed by a MITRE ATT&CK Mapping section. Use your knowledge of MITRE ATT&CK and common external threat indicators. No internal reasoning or preamble."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=2000
+            max_tokens=2500
         )
         raw = r.choices[0].message.content or ""
         cleaned = strip_reasoning(raw)
