@@ -10,13 +10,14 @@ Near-real-time Zeek log summarization, network graphing, and temporal anomaly de
 
 > **Single-node branch**  
 > This branch adds a single-GB10 path for when the second node is unavailable.  
+> Default model: `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4` (efficient on one GB10).  
 > Use `./deploy-single.sh` (or the compose file below) instead of the multi-node `deploy.sh`.
 
 ## System Architecture
 
 ![Zeek Agent Architecture](images/zeek-agent-architecture.jpg)
 
-The system continuously ingests network traffic via Zeek, analyzes recent windows with a large language model running across two DGX Spark nodes, stores every summary in long-term memory (MemPalace), and presents an interactive Streamlit UI with a live network graph, connection tables, notices, and a timeline of past analyses.
+The system continuously ingests network traffic via Zeek, analyzes recent windows with a large language model, stores every summary in long-term memory (MemPalace), and presents an interactive Streamlit UI with a live network graph, connection tables, notices, and a timeline of past analyses.
 
 ### Components
 
@@ -24,9 +25,9 @@ The system continuously ingests network traffic via Zeek, analyzes recent window
 |-------|-----------|------|
 | **Capture** | Zeek (host network) | Packet capture on the chosen interface; writes `conn.log`, `notice.log`, and other logs to a shared volume |
 | **Analysis UI** | Streamlit summarizer | Parses the last N minutes of logs, renders an interactive D3 network graph (internal / external / IPv6 zones), calls the LLM, and displays a timeline of stored summaries |
-| **Inference** | vLLM + Ray (2× GB10) | Serves `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` with tensor-parallel-size=2 via an OpenAI-compatible API |
+| **Inference** | vLLM | Serves an OpenAI-compatible endpoint (multi-node: 120B Super on Ray TP=2; single-node: Lightning 30B-A3B) |
 | **Long-term memory** | MemPalace MCP server | Stores every LLM summary as a drawer; retrieves historical context for the current top talkers so the model can compare against baseline |
-| **Orchestration** | `deploy.sh` + compose files | Brings up the Ray cluster, starts vLLM, optionally onboards NemoClaw/OpenShell, then starts the analysis stack |
+| **Orchestration** | `deploy.sh` / `deploy-single.sh` + compose files | Brings up vLLM (and optionally NemoClaw/OpenShell), then starts the analysis stack |
 
 ### Data Flow
 
@@ -41,72 +42,57 @@ The system continuously ingests network traffic via Zeek, analyzes recent window
 
 ### Prerequisites
 
-- Two DGX Spark (GB10) nodes on the same fabric (RoCE/Ethernet)
-- Docker + NVIDIA Container Toolkit on both
+- Docker + NVIDIA Container Toolkit
 - Hugging Face token with access to the Nemotron model
-- Zeek logs directory on the head node (or an NFS mount shared across nodes)
+- Zeek logs directory on the host (or an NFS mount)
 
 ### 1. Configure
 
 ```bash
 cp .env.example .env
-# Edit .env — set HEAD_IP, NCCL_IF, HF_TOKEN, ZEEK_IFACE, MEMPALACE_TOKEN, etc.
+# Edit .env — set HF_TOKEN, ZEEK_IFACE, MEMPALACE_TOKEN, etc.
+# VLLM_MODEL defaults to the Lightning 30B on this branch.
 ```
 
-### 2. Deploy the full stack (head node)
-
-```bash
-chmod +x deploy.sh start-vllm.sh mempalace-init.sh
-./deploy.sh
-```
-
-On the worker node (after the head is up):
-
-```bash
-./deploy.sh --worker-only
-```
-
-The script:
-
-1. Starts the Ray head
-2. Waits for the second GPU to join
-3. Launches vLLM inside the head container (`tensor-parallel-size=2`, Ray executor)
-4. Optionally onboards NemoClaw/OpenShell against the vLLM endpoint
-5. Starts the Zeek + MemPalace + Streamlit analysis stack
-
-### 3. Access the UI
-
-- **Streamlit UI**: `http://<head-ip>:8501`
-- **vLLM API**: `http://<head-ip>:8000/v1`
-- **MemPalace MCP**: `http://<head-ip>:8080/mcp` (bearer token required)
-
-## Single-Node Operation (this branch)
-
-When only one GB10 is available:
+### 2. Deploy (single-node)
 
 ```bash
 git checkout single-node
 chmod +x deploy-single.sh
 ./deploy-single.sh
-# or
-./deploy-single.sh --skip-onboard
+# or skip NemoClaw onboard:
+# ./deploy-single.sh --skip-onboard
 ```
 
-This uses `docker-compose.vllm-single.yml` (tensor-parallel-size=1, no Ray).
+This uses `docker-compose.vllm-single.yml` (tensor-parallel-size=1, no Ray) with the Lightning 30B model.
 
-**Memory note:** The 120B NVFP4 model is large. If it fails to load on one GB10, lower `--max-model-len` (and/or `--gpu-memory-utilization`) in `docker-compose.vllm-single.yml`.
+### 3. Access the UI
 
-When the second node returns, switch back to `main` and use the normal `deploy.sh` flow.
+- **Streamlit UI**: `http://<node-ip>:8501`
+- **vLLM API**: `http://<node-ip>:8000/v1`
+- **MemPalace MCP**: `http://<node-ip>:8080/mcp` (bearer token required)
+
+## Single-Node Operation
+
+When only one GB10 is available:
+
+```bash
+./deploy-single.sh
+```
+
+**Model:** `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4`  
+Optimized for single GB10 (NVFP4, ~30B total / ~3B active). Much lower memory pressure and higher throughput than the 120B Super.
+
+When the second node returns, switch back to `main` and use the normal multi-node `deploy.sh` flow with the 120B model if desired.
 
 ## Configuration Reference
 
 Key environment variables (see `.env.example`):
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `HEAD_IP` | auto | Fabric IP of the Ray head |
-| `NCCL_IF` | `eth0` | Interface for NCCL/GLOO |
-| `VLLM_MODEL` | Nemotron 3.5 Super VL 120B NVFP4 | Model served by vLLM |
+| Variable | Default (this branch) | Description |
+|----------|------------------------|-------------|
+| `VLLM_MODEL` | Nemotron 3.5 Lightning 30B-A3B NVFP4 | Model served by vLLM |
+| `VLLM_PORT` | `8000` | vLLM listen port |
 | `ZEEK_IFACE` | `eth0` | Interface Zeek captures on |
 | `ZEEK_LOG_DIR` | `/opt/zeek/logs` | Host path mounted into both Zeek and the summarizer |
 | `REFRESH_SECONDS` | `300` | UI / summary refresh interval |
@@ -128,11 +114,11 @@ Data persists in the `mempalace-data` volume. The init script (`mempalace-init.s
 
 ```
 .
-├── deploy.sh                      # Full cluster bring-up
+├── deploy.sh                      # Full cluster bring-up (main branch)
 ├── deploy-single.sh               # Single-GB10 bring-up (this branch)
-├── start-vllm.sh                  # Launches vLLM inside the Ray head
+├── start-vllm.sh                  # Launches vLLM inside the Ray head (multi-node)
 ├── docker-compose.vllm.yml         # Ray head + worker profiles
-├── docker-compose.vllm-single.yml  # Single-node vLLM
+├── docker-compose.vllm-single.yml  # Single-node vLLM (Lightning 30B default)
 ├── docker-compose.analysis.yml     # Zeek + MemPalace + Streamlit
 ├── mempalace-init.sh              # Ensures palace + collection on start
 ├── Dockerfile.vllm-ray             # Custom image with Ray pre-installed
