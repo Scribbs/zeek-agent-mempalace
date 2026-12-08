@@ -2,6 +2,7 @@
 # deploy-single.sh — Bring up single-node vLLM + analysis stack
 #
 # Use when only one GB10 is available (e.g. head node down).
+# Default model is optimized for single GB10.
 #
 # Usage:
 #   ./deploy-single.sh
@@ -20,7 +21,7 @@ if [[ -f .env ]]; then
 fi
 
 VLLM_PORT="${VLLM_PORT:-8000}"
-VLLM_MODEL="${VLLM_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4}"
+VLLM_MODEL="${VLLM_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4}"
 SANDBOX_NAME="${SANDBOX_NAME:-OpenClaw}"
 GATEWAY_PORT="${NEMOCLAW_GATEWAY_PORT:-9090}"
 
@@ -100,5 +101,4 @@ echo "vLLM:        http://localhost:${VLLM_PORT}/v1"
 echo "Summarizer:  http://localhost:8501"
 echo "NemoClaw:    nemoclaw list  /  openshell status"
 echo ""
-echo "Note: 120B model may be memory-constrained on one GB10."
-echo "If it OOMs, lower max-model-len in docker-compose.vllm-single.yml."
+echo "Model: $MODEL_ID (optimized for single GB10)"
