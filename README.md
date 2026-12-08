@@ -8,6 +8,10 @@ Near-real-time Zeek log summarization, network graphing, and temporal anomaly de
 
 </div>
 
+> **Single-node branch**  
+> This branch adds a single-GB10 path for when the second node is unavailable.  
+> Use `./deploy-single.sh` (or the compose file below) instead of the multi-node `deploy.sh`.
+
 ## System Architecture
 
 ![Zeek Agent Architecture](images/zeek-agent-architecture.jpg)
@@ -76,6 +80,24 @@ The script:
 - **vLLM API**: `http://<head-ip>:8000/v1`
 - **MemPalace MCP**: `http://<head-ip>:8080/mcp` (bearer token required)
 
+## Single-Node Operation (this branch)
+
+When only one GB10 is available:
+
+```bash
+git checkout single-node
+chmod +x deploy-single.sh
+./deploy-single.sh
+# or
+./deploy-single.sh --skip-onboard
+```
+
+This uses `docker-compose.vllm-single.yml` (tensor-parallel-size=1, no Ray).
+
+**Memory note:** The 120B NVFP4 model is large. If it fails to load on one GB10, lower `--max-model-len` (and/or `--gpu-memory-utilization`) in `docker-compose.vllm-single.yml`.
+
+When the second node returns, switch back to `main` and use the normal `deploy.sh` flow.
+
 ## Configuration Reference
 
 Key environment variables (see `.env.example`):
@@ -107,8 +129,10 @@ Data persists in the `mempalace-data` volume. The init script (`mempalace-init.s
 ```
 .
 ├── deploy.sh                      # Full cluster bring-up
+├── deploy-single.sh               # Single-GB10 bring-up (this branch)
 ├── start-vllm.sh                  # Launches vLLM inside the Ray head
 ├── docker-compose.vllm.yml         # Ray head + worker profiles
+├── docker-compose.vllm-single.yml  # Single-node vLLM
 ├── docker-compose.analysis.yml     # Zeek + MemPalace + Streamlit
 ├── mempalace-init.sh              # Ensures palace + collection on start
 ├── Dockerfile.vllm-ray             # Custom image with Ray pre-installed
