@@ -219,12 +219,17 @@ def ip_zone(ip: str) -> str:
         return "internal"
     return "external"
 
-@lru_cache(maxsize=256)
-def lookup_whois(ip: str) -> str:
-    """Return a short WHOIS organization / network name for an IP."""
+import socket
+
+@lru_cache(maxsize=512)
+def lookup_whois(ip: str, timeout: float = 2.0) -> str:
+    """Return a short WHOIS organization / network name for an IP (with timeout)."""
     try:
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(timeout)
         obj = IPWhois(ip)
         result = obj.lookup_rdap(depth=1)
+        socket.setdefaulttimeout(old_timeout)
         network = result.get("network") or {}
         name = network.get("name") or network.get("handle") or ""
         org = ""
@@ -239,8 +244,8 @@ def lookup_whois(ip: str) -> str:
     except Exception:
         return "Lookup failed"
 
-def build_sankey(conn: pd.DataFrame, max_flows: int = 40):
-    """Build a Plotly Sankey of source → external destination (with WHOIS label)."""
+def build_sankey(conn: pd.DataFrame, max_flows: int = 40, do_whois: bool = True, whois_limit: int = 10):
+    """Build a Plotly Sankey of source → external destination (optional WHOIS on top N)."""
     if conn.empty or "id.orig_h" not in conn.columns or "id.resp_h" not in conn.columns:
         return None
 
@@ -265,13 +270,18 @@ def build_sankey(conn: pd.DataFrame, max_flows: int = 40):
     sources = agg["id.orig_h"].unique().tolist()
     destinations = agg["id.resp_h"].unique().tolist()
 
-    # Labels: sources plain, destinations with WHOIS
+    # Labels: sources plain, destinations with optional WHOIS (top N only)
     labels = sources[:]
     dest_labels = []
+    whois_count = 0
     for dst in destinations:
-        whois = lookup_whois(dst)
-        short = whois if len(whois) < 40 else whois[:37] + "..."
-        dest_labels.append(f"{dst}<br>{short}")
+        if do_whois and whois_count < whois_limit:
+            whois = lookup_whois(dst, timeout=2.0)
+            whois_count += 1
+            short = whois if len(whois) < 40 else whois[:37] + "..."
+            dest_labels.append(f"{dst}<br>{short}")
+        else:
+            dest_labels.append(dst)
     labels.extend(dest_labels)
 
     src_index = {ip: i for i, ip in enumerate(sources)}
@@ -481,6 +491,7 @@ with st.sidebar:
         show_particles = st.checkbox("Animate edge particles", value=True)
         show_search = st.checkbox("Show search", value=True)
         highlight_ip = st.text_input("Highlight IP (exact)", "")
+        do_whois = st.checkbox("WHOIS on Sankey (top 10, 2s timeout)", value=True)
 
     with st.expander("Timeline", expanded=False):
         past = load_summaries()
@@ -590,7 +601,7 @@ while True:
         # Sankey: source → external destination (with WHOIS)
         st.subheader("Traffic Flows (Sankey)")
         st.caption("Left = source IPs · Right = external destinations (labeled with WHOIS/network name) · Width = connection count")
-        sankey_fig = build_sankey(conn)
+        sankey_fig = build_sankey(conn, do_whois=do_whois)
         if sankey_fig is not None:
             st.plotly_chart(sankey_fig, use_container_width=True)
         else:
