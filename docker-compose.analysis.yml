@@ -14,7 +14,7 @@ services:
     working_dir: /usr/local/zeek/logs
     environment:
       - ZEEK_IFACE=${ZEEK_IFACE:-wlP9s9}
-      - ZEEK_WORKERS=${ZEEK_WORKERS:-8}
+      - ZEEK_WORKERS=${ZEEK_WORKERS:-1}
     volumes:
       - ${ZEEK_LOG_DIR:-/opt/zeek/logs}:/usr/local/zeek/logs
       - ./zeek-start.sh:/zeek-start.sh:ro
