@@ -346,6 +346,23 @@ def build_d3_graph(df, max_edges=150, zone_filter=None):
     zones = [z for z in all_zones if zone_filter is None or z.name in zone_filter]
     return list(nodes_dict.values()), links, zones
 
+def linkify_attack(text: str) -> str:
+    """Turn MITRE ATT&CK technique IDs into clickable links."""
+    def repl(m):
+        full = m.group(0)
+        if text[max(0, m.start()-1):m.start()] == "[":
+            return full
+        tid = m.group(1)
+        sub = m.group(2)
+        if sub:
+            url = f"https://attack.mitre.org/techniques/{tid}/{sub}/"
+            label = f"{tid}.{sub}"
+        else:
+            url = f"https://attack.mitre.org/techniques/{tid}/"
+            label = tid
+        return f"[{label}]({url})"
+    return re.sub(r"\b(T\d{4})(?:\.(\d{3}))?\b", repl, text)
+
 def strip_reasoning(text: str) -> str:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     lines = text.splitlines()
@@ -608,11 +625,11 @@ while True:
         if selected_idx is not None and selected_idx > 0:
             hist = past[selected_idx]
             st.info(f"Historical summary from {hist['timestamp'][:19].replace('T', ' ')} UTC")
-            st.markdown(hist["summary"])
+            st.markdown(linkify_attack(hist["summary"]))
         else:
             with st.spinner("Summarizing..."):
                 summary = summarize(blob, historical)
-                st.markdown(summary)
+                st.markdown(linkify_attack(summary))
                 # Full model output (reasoning + details) in a dropdown
                 if FULL_MD.exists():
                     with st.expander("Full model output (reasoning + details)", expanded=False):
