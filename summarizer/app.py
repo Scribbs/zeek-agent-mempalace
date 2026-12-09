@@ -374,34 +374,40 @@ def linkify_attack(text: str) -> str:
     return re.sub(r"\b(T\d{4})(?:\.(\d{3}))?\b", repl, text)
 
 def strip_reasoning(text: str) -> str:
-    """Remove chain-of-thought and keep only the structured summary."""
+    """Aggressively remove chain-of-thought; keep only the final structured section."""
+    if not text:
+        return ""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r".*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"```thinking.*?```", "", text, flags=re.DOTALL | re.IGNORECASE)
-    m = re.search(r"(?im)^(##\s*(Findings|MITRE|Summary|Analyst))", text)
-    if m:
-        text = text[m.start():]
+
+    matches = list(re.finditer(r"(?im)^##\s*(Findings|MITRE ATT&CK Mapping|MITRE|Summary)", text))
+    if matches:
+        text = text[matches[-1].start():]
+
     lines = text.splitlines()
     cleaned = []
     skip_prefixes = (
-        "here's a thinking", "here is a thinking", "thinking process",
+        "here's a thinking", "here is a thinking", "thinking process:",
         "analyze user request", "examine provided", "synthesize findings",
         "now map to", "let's draft", "let me ", "i need to", "i'll ",
         "output only", "no reasoning", "no preamble", "return only",
         "use historical", "let's analyze", "analysis:",
-        "requirements:", "user wants",
+        "requirements:", "user wants", "given the", "however,", "but then",
+        "the user ", "the prompt ", "re-reading", "i should ",
+        "check if", "double-check", "to be safe", "one thing:",
     )
     for line in lines:
         lower = line.strip().lower()
         if any(lower.startswith(p) for p in skip_prefixes):
             continue
-        if lower.startswith(("1.", "2.", "3.", "4.", "5.")) and any(w in lower for w in ("analyze", "examine", "map", "draft", "structure")):
+        if lower.startswith(("1.", "2.", "3.", "4.", "5.", "6.")) and any(
+            w in lower for w in ("analyze", "examine", "map", "draft", "structure", "identify", "compare")
+        ):
             continue
         cleaned.append(line)
-    result = "\n".join(cleaned).strip()
-    m2 = re.search(r"(?im)^##\s*Findings", result)
-    if m2 and m2.start() > 200:
-        result = result[m2.start():]
-    return result
+
+    return "\n".join(cleaned).strip()
 
 def summarize(text, historical_context=""):
     if not text.strip():
@@ -443,7 +449,7 @@ Findings:
         r1 = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY a ## Findings section with bullets. No thinking, no preamble, no MITRE."},
+                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY the ## Findings section. Start your response with ## Findings. Do not include any thinking, analysis steps, or preamble."},
                 {"role": "user", "content": findings_prompt}
             ],
             temperature=0.1,
@@ -456,7 +462,7 @@ Findings:
         r2 = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY a ## MITRE ATT&CK Mapping section. No thinking, no preamble."},
+                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY the ## MITRE ATT&CK Mapping section. Start your response with ## MITRE ATT&CK Mapping. Do not include any thinking, analysis steps, or preamble."},
                 {"role": "user", "content": mitre_prompt_template.format(findings=findings)}
             ],
             temperature=0.1,
