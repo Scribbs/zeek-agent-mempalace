@@ -31,6 +31,46 @@ WINDOW_MIN = int(os.getenv("LOG_WINDOW_MINUTES", "15"))
 MEMPALACE_URL = os.getenv("MEMPALACE_URL", "").rstrip("/")
 MEMPALACE_TOKEN = os.getenv("MEMPALACE_TOKEN", "").strip()
 
+VLLM_METRICS_URL = os.getenv("VLLM_BASE_URL", "http://host.docker.internal:8000/v1").replace("/v1", "") + "/metrics"
+
+def fetch_vllm_metrics():
+    """Pull key Prometheus metrics from vLLM /metrics."""
+    try:
+        r = httpx.get(VLLM_METRICS_URL, timeout=3.0)
+        r.raise_for_status()
+        text = r.text
+    except Exception as e:
+        return {"error": str(e)}
+
+    def grab(name):
+        # Match gauge or counter value (first numeric after the metric name)
+        m = re.search(rf"^{re.escape(name)}(?:\{{[^}}]*\}})?\s+([0-9.eE+-]+)", text, re.MULTILINE)
+        return float(m.group(1)) if m else None
+
+    prompt = grab("vllm:prompt_tokens_total") or grab("vllm:prompt_tokens")
+    gen = grab("vllm:generation_tokens_total") or grab("vllm:generation_tokens")
+    kv = grab("vllm:kv_cache_usage_perc") or grab("vllm:gpu_cache_usage_perc")
+    hits = grab("vllm:prefix_cache_hits_total") or grab("vllm:prefix_cache_hits")
+    queries = grab("vllm:prefix_cache_queries_total") or grab("vllm:prefix_cache_queries")
+    running = grab("vllm:num_requests_running")
+    waiting = grab("vllm:num_requests_waiting")
+    preemptions = grab("vllm:num_preemptions_total") or grab("vllm:num_preemptions")
+
+    hit_rate = None
+    if hits is not None and queries and queries > 0:
+        hit_rate = hits / queries
+
+    return {
+        "prompt_tokens": prompt,
+        "generation_tokens": gen,
+        "kv_cache_perc": kv,
+        "prefix_hit_rate": hit_rate,
+        "requests_running": running,
+        "requests_waiting": waiting,
+        "preemptions": preemptions,
+    }
+
+
 PREFER_MAP = {
     "weird": ["ts", "name", "id.orig_h", "id.resp_h", "notice", "peer"],
     "http": ["ts", "id.orig_h", "id.resp_h", "method", "host", "uri", "status_code", "user_agent"],
@@ -409,45 +449,64 @@ def render_log_table(title: str, df: pd.DataFrame, status: str, msg: str | None,
         else:
             st.info("No data")
 
-# Sidebar controls
+# Sidebar controls (collapsible)
 with st.sidebar:
-    st.header("Graph Controls")
-    layout = st.selectbox("Layout", ["force", "radial", "hierarchical", "grid", "community"], index=0)
-    max_edges = st.slider("Max edges", 20, 300, 120, 10)
-    zone_options = ["internal", "external", "ipv6"]
-    zone_filter = st.multiselect(
-        "Show zones",
-        zone_options,
-        default=zone_options,
-        help="internal = private IPv4, external = public IPv4, ipv6 = IPv6",
-    )
-    show_hulls = st.checkbox("Show zone hulls", value=True)
-    show_particles = st.checkbox("Animate edge particles", value=True)
-    show_search = st.checkbox("Show search", value=True)
-    highlight_ip = st.text_input("Highlight IP (exact)", "")
-
-    st.header("Timeline")
-    past = load_summaries()
-    if past:
-        labels = [f"{e['timestamp'][:19].replace('T', ' ')} UTC" for e in past]
-        selected_idx = st.selectbox(
-            "View past summary",
-            range(len(past)),
-            format_func=lambda i: labels[i],
-            index=0,
+    with st.expander("Graph Controls", expanded=True):
+        layout = st.selectbox("Layout", ["force", "radial", "hierarchical", "grid", "community"], index=0)
+        max_edges = st.slider("Max edges", 20, 300, 120, 10)
+        zone_options = ["internal", "external", "ipv6"]
+        zone_filter = st.multiselect(
+            "Show zones",
+            zone_options,
+            default=zone_options,
+            help="internal = private IPv4, external = public IPv4, ipv6 = IPv6",
         )
-        st.caption(f"{len(past)} stored summaries")
-    else:
-        selected_idx = None
-        st.caption("No past summaries yet")
+        show_hulls = st.checkbox("Show zone hulls", value=True)
+        show_particles = st.checkbox("Animate edge particles", value=True)
+        show_search = st.checkbox("Show search", value=True)
+        highlight_ip = st.text_input("Highlight IP (exact)", "")
 
-    if mempalace_available():
-        if MEMPALACE_TOKEN:
-            st.success(f"MemPalace memory enabled (token length: {len(MEMPALACE_TOKEN)})")
+    with st.expander("Timeline", expanded=False):
+        past = load_summaries()
+        if past:
+            labels = [f"{e['timestamp'][:19].replace('T', ' ')} UTC" for e in past]
+            selected_idx = st.selectbox(
+                "View past summary",
+                range(len(past)),
+                format_func=lambda i: labels[i],
+                index=0,
+            )
+            st.caption(f"{len(past)} stored summaries")
         else:
-            st.warning("MemPalace enabled but no token set")
-    else:
-        st.info("MemPalace disabled (set MEMPALACE_URL)")
+            selected_idx = None
+            st.caption("No past summaries yet")
+
+    with st.expander("vLLM Metrics", expanded=True):
+        m = fetch_vllm_metrics()
+        if "error" in m:
+            st.warning(f"vLLM metrics unavailable: {m['error']}")
+        else:
+            c1, c2 = st.columns(2)
+            c1.metric("Prompt tokens", f"{int(m['prompt_tokens'] or 0):,}")
+            c2.metric("Gen tokens", f"{int(m['generation_tokens'] or 0):,}")
+            if m.get("kv_cache_perc") is not None:
+                st.metric("KV cache", f"{m['kv_cache_perc']*100:.1f}%")
+            if m.get("prefix_hit_rate") is not None:
+                st.metric("Prefix cache hit", f"{m['prefix_hit_rate']*100:.1f}%")
+            st.caption(
+                f"Running: {int(m.get('requests_running') or 0)}  ·  "
+                f"Waiting: {int(m.get('requests_waiting') or 0)}  ·  "
+                f"Preemptions: {int(m.get('preemptions') or 0)}"
+            )
+
+    with st.expander("Memory / Status", expanded=False):
+        if mempalace_available():
+            if MEMPALACE_TOKEN:
+                st.success(f"MemPalace enabled (token len: {len(MEMPALACE_TOKEN)})")
+            else:
+                st.warning("MemPalace enabled but no token")
+        else:
+            st.info("MemPalace disabled")
 
 placeholder = st.empty()
 while True:
