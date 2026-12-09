@@ -417,38 +417,68 @@ def summarize(text, historical_context=""):
     if not text.strip():
         return "No recent data."
     hist = f"\n\nHistorical context from MemPalace:\n{historical_context}" if historical_context else ""
-    prompt = f"""Summarize these Zeek logs for a security analyst.
+    log_blob = text[:12000]
+
+    # --- Call 1: Findings ---
+    findings_prompt = f"""Analyze these Zeek logs and produce ONLY a ## Findings section.
 
 Requirements:
-- Return a concise structured summary with two sections:
-  ## Findings
-  - Bullet list of notable security observations (cover all log types: conn, notice, weird, http, dns, files, ssl, etc.).
-  - Call out unusual ports, one-way flows (S0), high volume, rare destinations, protocol anomalies.
-  ## MITRE ATT&CK Mapping
-  - For each significant finding, list potential MITRE ATT&CK techniques (tactic + technique ID + name) that the observed behavior could map to.
-  - Base mappings on the model's knowledge of ATT&CK and common threat behaviors.
-  - If external IPs or domains appear, note any known associations from training knowledge (e.g., CDN, cloud provider, known malware C2 patterns) when relevant.
-- Compare against the provided historical context when available and highlight deviations.
-- No long reasoning or preamble. Keep it analyst-ready.
+- Start directly with ## Findings
+- Bullet list of notable security observations covering all log types (conn, notice, weird, http, dns, files, ssl, etc.)
+- Call out unusual ports, one-way flows (S0), high volume, rare destinations, protocol anomalies
+- Compare against historical context when available and highlight deviations
+- No thinking process, no preamble, no MITRE section
 
-{text[:16000]}{hist}"""
+Logs:
+{log_blob}{hist}"""
+
+    # --- Call 2: MITRE (uses the findings) ---
+    mitre_prompt_template = """Based on the Findings below, produce ONLY a ## MITRE ATT&CK Mapping section.
+
+Requirements:
+- Start directly with ## MITRE ATT&CK Mapping
+- For each significant finding, list potential MITRE ATT&CK techniques (tactic + technique ID + name)
+- Note known associations for external IPs/domains (CDN, cloud, known C2 patterns) when relevant
+- No thinking process, no preamble, no Findings section
+
+Findings:
+{findings}
+"""
+
     try:
-        r = client.chat.completions.create(
+        # Findings call
+        r1 = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY two markdown sections: ## Findings (bullets) then ## MITRE ATT&CK Mapping. No thinking process, no preamble, no analysis steps, no 'Here's a thinking process'. Start directly with ## Findings."},
-                {"role": "user", "content": prompt}
+                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY a ## Findings section with bullets. No thinking, no preamble, no MITRE."},
+                {"role": "user", "content": findings_prompt}
             ],
             temperature=0.1,
-            max_tokens=3500
+            max_tokens=16000
         )
-        raw = r.choices[0].message.content or ""
-        cleaned = strip_reasoning(raw)
-        final = cleaned if cleaned else raw
-        # Persist full model output (reasoning + final) for the UI expander
+        findings_raw = r1.choices[0].message.content or ""
+        findings = strip_reasoning(findings_raw) or findings_raw
+
+        # MITRE call
+        r2 = client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY a ## MITRE ATT&CK Mapping section. No thinking, no preamble."},
+                {"role": "user", "content": mitre_prompt_template.format(findings=findings)}
+            ],
+            temperature=0.1,
+            max_tokens=16000
+        )
+        mitre_raw = r2.choices[0].message.content or ""
+        mitre = strip_reasoning(mitre_raw) or mitre_raw
+
+        final = f"{findings}\n\n{mitre}".strip()
+        raw_combined = f"=== FINDINGS RAW ===\n{findings_raw}\n\n=== MITRE RAW ===\n{mitre_raw}"
+
+        # Persist full output
         try:
             ts = utcnow().strftime("%Y%m%dT%H%M%SZ")
-            md = f"# Zeek Summary — {ts}\n\n## Cleaned (shown in UI)\n\n{final}\n\n## Full model output\n\n{raw}\n"
+            md = f"# Zeek Summary — {ts}\n\n## Cleaned (shown in UI)\n\n{final}\n\n## Full model output\n\n{raw_combined}\n"
             FULL_MD.write_text(md)
             (FULL_DIR / f"summary_{ts}.md").write_text(md)
         except Exception:
