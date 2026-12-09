@@ -554,7 +554,7 @@ with st.sidebar:
         show_particles = st.checkbox("Animate edge particles", value=True)
         show_search = st.checkbox("Show search", value=True)
         highlight_ip = st.text_input("Highlight IP (exact)", "")
-        do_whois = st.checkbox("WHOIS on Sankey (top 10, 2s timeout)", value=True)
+        do_whois = st.checkbox("WHOIS on Sankey (top 10, 2s timeout)", value=False)
 
     with st.expander("Timeline", expanded=False):
         past = load_summaries()
