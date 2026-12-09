@@ -377,19 +377,41 @@ def linkify_attack(text: str) -> str:
     return re.sub(r"\b(T\d{4})(?:\.(\d{3}))?\b", repl, text)
 
 def strip_reasoning(text: str) -> str:
+    """Remove chain-of-thought and keep only the structured summary."""
+    # Drop <think> blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"```thinking.*?```", "", text, flags=re.DOTALL | re.IGNORECASE)
+
+    # Prefer everything from the first real section header onward
+    m = re.search(r"(?im)^(##\s*(Findings|MITRE|Summary|Analyst))", text)
+    if m:
+        text = text[m.start():]
+
     lines = text.splitlines()
     cleaned = []
     skip_prefixes = (
+        "here's a thinking", "here is a thinking", "thinking process",
+        "analyze user request", "examine provided", "synthesize findings",
+        "now map to", "let's draft", "let me ", "i need to", "i'll ",
         "output only", "no reasoning", "no preamble", "return only",
         "use historical", "let's analyze", "analysis:",
+        "requirements:", "user wants",
     )
     for line in lines:
         lower = line.strip().lower()
         if any(lower.startswith(p) for p in skip_prefixes):
             continue
+        # Drop pure planning lines
+        if lower.startswith(("1.", "2.", "3.", "4.", "5.")) and any(w in lower for w in ("analyze", "examine", "map", "draft", "structure")):
+            continue
         cleaned.append(line)
-    return "\n".join(cleaned).strip()
+
+    result = "\n".join(cleaned).strip()
+    # If we still have a huge preamble, cut again at Findings
+    m2 = re.search(r"(?im)^##\s*Findings", result)
+    if m2 and m2.start() > 200:
+        result = result[m2.start():]
+    return result
 
 def summarize(text, historical_context=""):
     if not text.strip():
@@ -414,11 +436,11 @@ Requirements:
         r = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": "You are a cybersecurity analyst. Output a concise Findings section followed by a MITRE ATT&CK Mapping section. Use your knowledge of MITRE ATT&CK and common external threat indicators. No internal reasoning or preamble."},
+                {"role": "system", "content": "You are a cybersecurity analyst. Output ONLY two markdown sections: ## Findings (bullets) then ## MITRE ATT&CK Mapping. No thinking process, no preamble, no analysis steps, no 'Here's a thinking process'. Start directly with ## Findings."},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.1,
-            max_tokens=2500
+            max_tokens=3500
         )
         raw = r.choices[0].message.content or ""
         cleaned = strip_reasoning(raw)
