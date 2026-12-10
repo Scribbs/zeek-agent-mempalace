@@ -474,6 +474,12 @@ Findings:
         mitre_raw = r2.choices[0].message.content or ""
         mitre = strip_reasoning(mitre_raw) or mitre_raw
 
+        # Force clean section headers
+        if not findings.strip().startswith("## Findings"):
+            findings = "## Findings\n" + findings.strip()
+        if not mitre.strip().startswith("## MITRE"):
+            mitre = "## MITRE ATT&CK Mapping\n" + mitre.strip()
+
         final = f"{findings}\n\n{mitre}".strip()
         raw_combined = f"=== FINDINGS RAW ===\n{findings_raw}\n\n=== MITRE RAW ===\n{mitre_raw}"
 
@@ -706,7 +712,7 @@ while True:
                             FULL_MD.read_text(),
                             file_name=FULL_MD.name,
                             mime="text/markdown",
-                            key="download_latest_full",
+                            key=f"download_latest_full_{utcnow().strftime('%H%M%S%f')}",
                         )
                 if summary and not summary.startswith("LLM error") and summary != "No recent data.":
                     save_summary(summary)
