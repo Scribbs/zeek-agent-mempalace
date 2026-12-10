@@ -1,4 +1,5 @@
 import streamlit as st
+from scapy.all import rdpcap, IP, IPv6, TCP, UDP
 import pandas as pd
 import time
 import os
@@ -598,9 +599,64 @@ with st.sidebar:
         else:
             st.info("MemPalace disabled")
 
+
+def pcap_to_conn_text(pcap_bytes: bytes) -> str:
+    """Extract a simple connection summary from a PCAP using scapy."""
+    import tempfile, os
+    with tempfile.NamedTemporaryFile(suffix=".pcap", delete=False) as f:
+        f.write(pcap_bytes)
+        tmp = f.name
+    try:
+        packets = rdpcap(tmp)
+    except Exception as e:
+        return f"Failed to parse PCAP: {e}"
+    finally:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+
+    rows = []
+    for pkt in packets[:5000]:  # cap for safety
+        if IP in pkt:
+            ip = pkt[IP]
+            proto = "TCP" if TCP in pkt else ("UDP" if UDP in pkt else "IP")
+            sport = pkt[TCP].sport if TCP in pkt else (pkt[UDP].sport if UDP in pkt else 0)
+            dport = pkt[TCP].dport if TCP in pkt else (pkt[UDP].dport if UDP in pkt else 0)
+            rows.append(f"{ip.src}:{sport} -> {ip.dst}:{dport} {proto} len={len(pkt)}")
+        elif IPv6 in pkt:
+            ip = pkt[IPv6]
+            proto = "TCP" if TCP in pkt else ("UDP" if UDP in pkt else "IPv6")
+            sport = pkt[TCP].sport if TCP in pkt else (pkt[UDP].sport if UDP in pkt else 0)
+            dport = pkt[TCP].dport if TCP in pkt else (pkt[UDP].dport if UDP in pkt else 0)
+            rows.append(f"{ip.src}:{sport} -> {ip.dst}:{dport} {proto} len={len(pkt)}")
+    if not rows:
+        return "No IP traffic found in PCAP."
+    return "\n".join(rows[:2000])  # keep prompt size reasonable
+
+
+tab_live, tab_static = st.tabs(["Live Traffic", "Static Analysis (PCAP)"])
+
+with tab_static:
+    st.subheader("Upload a PCAP for one-shot analysis")
+    st.caption("Ephemeral — results are not written to MemPalace or the timeline.")
+    uploaded = st.file_uploader("PCAP file", type=["pcap", "pcapng", "cap"], key="pcap_uploader")
+    if uploaded is not None:
+        with st.spinner("Parsing PCAP and summarizing..."):
+            pcap_text = pcap_to_conn_text(uploaded.getvalue())
+            if pcap_text.startswith("Failed") or pcap_text.startswith("No IP"):
+                st.error(pcap_text)
+            else:
+                st.caption(f"Extracted {len(pcap_text.splitlines())} connections (capped)")
+                summary = summarize(pcap_text, historical_context="")  # no MemPalace
+                st.markdown(linkify_attack(summary))
+                with st.expander("Extracted connection lines", expanded=False):
+                    st.code(pcap_text[:4000])
+
 placeholder = st.empty()
 while True:
     with placeholder.container():
+        with tab_live:
         all_logs = discover_logs()
         conn, conn_status, conn_msg = load_log("conn") if "conn" in all_logs else (pd.DataFrame(), "empty", "conn.log not found")
         notice, notice_status, notice_msg = load_log("notice") if "notice" in all_logs else (pd.DataFrame(), "empty", "notice.log not found")
