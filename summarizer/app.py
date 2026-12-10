@@ -600,8 +600,8 @@ with st.sidebar:
             st.info("MemPalace disabled")
 
 
-def pcap_to_conn_text(pcap_bytes: bytes) -> str:
-    """Extract a simple connection summary from a PCAP using scapy."""
+def pcap_to_conn_df(pcap_bytes: bytes) -> pd.DataFrame:
+    """Parse PCAP into a connection-like DataFrame (no artificial limits)."""
     import tempfile, os
     with tempfile.NamedTemporaryFile(suffix=".pcap", delete=False) as f:
         f.write(pcap_bytes)
@@ -609,7 +609,7 @@ def pcap_to_conn_text(pcap_bytes: bytes) -> str:
     try:
         packets = rdpcap(tmp)
     except Exception as e:
-        return f"Failed to parse PCAP: {e}"
+        return pd.DataFrame({"error": [str(e)]})
     finally:
         try:
             os.unlink(tmp)
@@ -617,41 +617,104 @@ def pcap_to_conn_text(pcap_bytes: bytes) -> str:
             pass
 
     rows = []
-    for pkt in packets[:5000]:  # cap for safety
+    for pkt in packets:
         if IP in pkt:
             ip = pkt[IP]
-            proto = "TCP" if TCP in pkt else ("UDP" if UDP in pkt else "IP")
-            sport = pkt[TCP].sport if TCP in pkt else (pkt[UDP].sport if UDP in pkt else 0)
-            dport = pkt[TCP].dport if TCP in pkt else (pkt[UDP].dport if UDP in pkt else 0)
-            rows.append(f"{ip.src}:{sport} -> {ip.dst}:{dport} {proto} len={len(pkt)}")
+            proto = "tcp" if TCP in pkt else ("udp" if UDP in pkt else "ip")
+            sport = int(pkt[TCP].sport) if TCP in pkt else (int(pkt[UDP].sport) if UDP in pkt else 0)
+            dport = int(pkt[TCP].dport) if TCP in pkt else (int(pkt[UDP].dport) if UDP in pkt else 0)
+            rows.append({
+                "id.orig_h": ip.src,
+                "id.resp_h": ip.dst,
+                "id.orig_p": sport,
+                "id.resp_p": dport,
+                "proto": proto,
+                "orig_bytes": len(pkt),
+                "resp_bytes": 0,
+                "conn_state": "S0",
+                "service": "",
+                "ts": pd.Timestamp.utcnow(),
+            })
         elif IPv6 in pkt:
             ip = pkt[IPv6]
-            proto = "TCP" if TCP in pkt else ("UDP" if UDP in pkt else "IPv6")
-            sport = pkt[TCP].sport if TCP in pkt else (pkt[UDP].sport if UDP in pkt else 0)
-            dport = pkt[TCP].dport if TCP in pkt else (pkt[UDP].dport if UDP in pkt else 0)
-            rows.append(f"{ip.src}:{sport} -> {ip.dst}:{dport} {proto} len={len(pkt)}")
+            proto = "tcp" if TCP in pkt else ("udp" if UDP in pkt else "ipv6")
+            sport = int(pkt[TCP].sport) if TCP in pkt else (int(pkt[UDP].sport) if UDP in pkt else 0)
+            dport = int(pkt[TCP].dport) if TCP in pkt else (int(pkt[UDP].dport) if UDP in pkt else 0)
+            rows.append({
+                "id.orig_h": ip.src,
+                "id.resp_h": ip.dst,
+                "id.orig_p": sport,
+                "id.resp_p": dport,
+                "proto": proto,
+                "orig_bytes": len(pkt),
+                "resp_bytes": 0,
+                "conn_state": "S0",
+                "service": "",
+                "ts": pd.Timestamp.utcnow(),
+            })
     if not rows:
-        return "No IP traffic found in PCAP."
-    return "\n".join(rows[:2000])  # keep prompt size reasonable
-
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
 
 tab_live, tab_static = st.tabs(["Live Traffic", "Static Analysis (PCAP)"])
 
 with tab_static:
     st.subheader("Upload a PCAP for one-shot analysis")
-    st.caption("Ephemeral — results are not written to MemPalace or the timeline.")
+    st.caption("Ephemeral — results are not written to MemPalace or the timeline. Max 500 MB.")
     uploaded = st.file_uploader("PCAP file", type=["pcap", "pcapng", "cap"], key="pcap_uploader")
     if uploaded is not None:
-        with st.spinner("Parsing PCAP and summarizing..."):
-            pcap_text = pcap_to_conn_text(uploaded.getvalue())
-            if pcap_text.startswith("Failed") or pcap_text.startswith("No IP"):
-                st.error(pcap_text)
+        with st.spinner("Parsing PCAP..."):
+            conn = pcap_to_conn_df(uploaded.getvalue())
+            if "error" in conn.columns:
+                st.error(conn["error"].iloc[0])
+            elif conn.empty:
+                st.info("No IP traffic found in PCAP.")
             else:
-                st.caption(f"Extracted {len(pcap_text.splitlines())} connections (capped)")
-                summary = summarize(pcap_text, historical_context="")  # no MemPalace
-                st.markdown(linkify_attack(summary))
-                with st.expander("Extracted connection lines", expanded=False):
-                    st.code(pcap_text[:4000])
+                st.caption(f"Parsed {len(conn):,} packets / connections")
+
+                # Force-directed graph
+                st.subheader("Network Graph")
+                nodes, links, zones = build_d3_graph(conn, max_edges=300)
+                if nodes and links:
+                    st_d3_network(
+                        nodes=nodes,
+                        links=links,
+                        zones=zones,
+                        layout="force",
+                        show_hulls=True,
+                        show_particles=True,
+                        show_search=True,
+                        height=520,
+                    )
+                else:
+                    st.info("No edges for graph")
+
+                # Sankey
+                st.subheader("Source → Destination Flows")
+                sankey_fig = build_sankey(conn, max_flows=60, do_whois=False)
+                if sankey_fig:
+                    st.plotly_chart(sankey_fig, use_container_width=True)
+                else:
+                    st.info("No external flows for Sankey")
+
+                # Connection table
+                render_log_table(
+                    "Connections from PCAP",
+                    conn,
+                    "ok",
+                    None,
+                    ["id.orig_h", "id.resp_h", "id.resp_p", "proto", "orig_bytes", "conn_state"],
+                    height=320,
+                    expanded=True,
+                )
+
+                # LLM summary (capped text for prompt size)
+                with st.spinner("Summarizing..."):
+                    sample = conn.head(2000)
+                    blob = sample.to_string(index=False)
+                    summary = summarize(blob, historical_context="")
+                    st.subheader("LLM Summary")
+                    st.markdown(linkify_attack(summary))
 
 placeholder = st.empty()
 while True:
