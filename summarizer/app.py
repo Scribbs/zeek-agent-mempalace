@@ -471,6 +471,13 @@ Findings:
         mitre_raw = r2.choices[0].message.content or ""
         mitre = strip_reasoning(mitre_raw) or mitre_raw
 
+        # Force clean section headers
+        if not findings.strip().startswith("## Findings"):
+            findings = "## Findings\n" + findings.strip()
+        if not mitre.strip().startswith("## MITRE"):
+            mitre = "## MITRE ATT&CK Mapping\n" + mitre.strip()
+
+
         final = f"{findings}
 
 {mitre}".strip()
