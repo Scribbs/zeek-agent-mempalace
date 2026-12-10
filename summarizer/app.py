@@ -719,7 +719,7 @@ while True:
                             FULL_MD.read_text(),
                             file_name=FULL_MD.name,
                             mime="text/markdown",
-                            key="download_latest_full",
+                            key=f"download_latest_full_{utcnow().strftime('%H%M%S%f')}",
                         )
                 if summary and not summary.startswith("LLM error") and summary != "No recent data.":
                     save_summary(summary)
